@@ -19,13 +19,11 @@
 
 ## Capturas de pantalla
 
-> *(Añade aquí 2–3 capturas limpias generadas únicamente con el **Caso Demo** integrado en `docs/screenshots/`)*
 
-<!--
 ![Dashboard del Caso](docs/screenshots/dashboard.png)
 ![Explorador y Línea de Tiempo](docs/screenshots/explorer.png)
 ![Grafo de Conexiones](docs/screenshots/connections.png)
--->
+
 
 ---
 
