@@ -1,0 +1,181 @@
+"""Registro central de plugins forenses y configuración de herramientas CLI."""
+
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from backend.core.audit import utc_now_iso
+from backend.core.config import settings
+from backend.core.database import get_global_db, init_global_db
+from backend.modules.base import ForensicPlugin
+
+
+class PluginRegistry:
+    """Gestiona el registro, consulta y configuración de plugins forenses."""
+
+    def __init__(self, global_db_path: Path | None = None) -> None:
+        self._plugins: dict[str, ForensicPlugin] = {}
+        self.global_db_path = global_db_path or settings.global_db_path
+        init_global_db(self.global_db_path)
+
+    def register(self, plugin: ForensicPlugin) -> None:
+        """Registra una instancia de plugin por su module_id."""
+        if not plugin.module_id:
+            raise ValueError("El plugin debe definir un module_id no vacío.")
+        self._plugins[plugin.module_id] = plugin
+
+    def get(self, module_id: str) -> ForensicPlugin | None:
+        """Obtiene un plugin registrado."""
+        return self._plugins.get(module_id)
+
+    def set_tool_path(self, module_id: str, executable_path: str, is_enabled: bool = True) -> dict[str, Any]:
+        """Guarda la ruta personalizada de una herramienta CLI y actualiza su estado."""
+        plugin = self.get(module_id)
+        if not plugin:
+            raise ValueError(f"Módulo no registrado: {module_id}")
+
+        status = plugin.check_availability(custom_path=executable_path)
+        now = utc_now_iso()
+
+        with get_global_db(self.global_db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO tool_configs (
+                    tool_id, executable_path, is_enabled, last_checked_utc, detected_version, is_available
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tool_id) DO UPDATE SET
+                    executable_path = excluded.executable_path,
+                    is_enabled = excluded.is_enabled,
+                    last_checked_utc = excluded.last_checked_utc,
+                    detected_version = excluded.detected_version,
+                    is_available = excluded.is_available
+                """,
+                (
+                    module_id,
+                    executable_path,
+                    1 if is_enabled else 0,
+                    now,
+                    status.version,
+                    1 if status.is_available else 0,
+                ),
+            )
+        return asdict(status)
+
+    def list_statuses(self) -> list[dict[str, Any]]:
+        """Devuelve el estado de disponibilidad de todos los plugins registrados."""
+        saved_configs: dict[str, dict[str, Any]] = {}
+        with get_global_db(self.global_db_path) as conn:
+            rows = conn.execute("SELECT * FROM tool_configs").fetchall()
+            for row in rows:
+                saved_configs[row["tool_id"]] = dict(row)
+
+        results: list[dict[str, Any]] = []
+        for module_id, plugin in self._plugins.items():
+            cfg = saved_configs.get(module_id, {})
+            custom_path = cfg.get("executable_path") or None
+            status = plugin.check_availability(custom_path=custom_path)
+            data = asdict(status)
+            data["is_enabled"] = bool(cfg.get("is_enabled", 1))
+            results.append(data)
+        return results
+
+
+plugin_registry = PluginRegistry()
+
+
+def register_builtin_plugins(registry: PluginRegistry) -> None:
+    """Registra todos los plugins forenses integrados en PRAETOR DFIR."""
+    from backend.modules.browsers_mail_meta import (
+        EmailParserPlugin,
+        ExifToolPlugin,
+        FirefoxPlugin,
+        HindsightPlugin,
+    )
+    from backend.modules.carving import BulkExtractorPlugin, PhotoRecPlugin
+    from backend.modules.evidence_tsk import EvidenceTSKPlugin
+    from backend.modules.ez_tools import (
+        AmcacheParserPlugin,
+        AppCompatCacheParserPlugin,
+        EvtxECmdPlugin,
+        JLECmdPlugin,
+        LECmdPlugin,
+        MFTECmdPlugin,
+        PECmdPlugin,
+        RBCmdPlugin,
+        RECmdPlugin,
+        SBECmdPlugin,
+        SrumECmdPlugin,
+        WxTCmdPlugin,
+    )
+    from backend.modules.kape import KapePlugin
+    from backend.modules.memory_mobile import AleappPlugin, IleappPlugin, Volatility3Plugin
+    from backend.modules.threat_detection import ChainsawPlugin, HayabusaPlugin, YaraPlugin
+    from backend.modules.timeline_plaso import PlasoPlugin
+    from backend.modules.linux_artifacts import LinuxArtifactsPlugin
+    from backend.modules.dissect_runner import DissectRunnerPlugin
+    from backend.modules.mac_apt_runner import MacAptPlugin
+
+    for cls in [
+        EvidenceTSKPlugin,
+        KapePlugin,
+        MFTECmdPlugin,
+        RBCmdPlugin,
+        LECmdPlugin,
+        JLECmdPlugin,
+        SBECmdPlugin,
+        RECmdPlugin,
+        WxTCmdPlugin,
+        PECmdPlugin,
+        AmcacheParserPlugin,
+        AppCompatCacheParserPlugin,
+        SrumECmdPlugin,
+        EvtxECmdPlugin,
+        PhotoRecPlugin,
+        BulkExtractorPlugin,
+        HayabusaPlugin,
+        ChainsawPlugin,
+        YaraPlugin,
+        HindsightPlugin,
+        FirefoxPlugin,
+        EmailParserPlugin,
+        ExifToolPlugin,
+        PlasoPlugin,
+        Volatility3Plugin,
+        AleappPlugin,
+        IleappPlugin,
+        LinuxArtifactsPlugin,
+        DissectRunnerPlugin,
+        MacAptPlugin,
+    ]:
+        registry.register(cls())
+
+
+register_builtin_plugins(plugin_registry)
+
+
+CUSTOM_PLUGINS_DIR = Path(__file__).resolve().parent.parent.parent / "plugins" / "custom"
+
+
+def reload_custom_plugins(registry: PluginRegistry, custom_dir: Path | None = None) -> list[str]:
+    """Carga o recarga en caliente los plugins personalizados desde plugins/custom/."""
+    from backend.modules.custom_loader import load_custom_plugins_from_dir
+
+    target_dir = custom_dir or CUSTOM_PLUGINS_DIR
+    loaded_ids: list[str] = []
+    for plugin in load_custom_plugins_from_dir(target_dir):
+        registry.register(plugin)
+        loaded_ids.append(plugin.module_id)
+    return loaded_ids
+
+
+reload_custom_plugins(plugin_registry)
+
+
+
+def get_saved_tool_path(registry: PluginRegistry, module_id: str) -> str | None:
+    """Devuelve la ruta executable_path guardada en tool_configs para un módulo."""
+    with get_global_db(registry.global_db_path) as conn:
+        row = conn.execute("SELECT executable_path FROM tool_configs WHERE tool_id = ?", (module_id,)).fetchone()
+        if row and row["executable_path"]:
+            return str(row["executable_path"])
+    return None

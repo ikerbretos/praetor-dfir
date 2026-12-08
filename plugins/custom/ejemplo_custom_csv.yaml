@@ -1,0 +1,18 @@
+module_id: ejemplo_custom_csv
+name: Ejemplo Custom CSV (Python)
+category: custom
+description: Plugin declarativo YAML de ejemplo que genera e ingiere un CSV forense.
+executable_name: python
+version_args: ["--version"]
+command_args:
+  - "-c"
+  - "import pathlib; out = pathlib.Path(r'{output}') / 'custom_out.csv'; out.write_text('ts,path,name,summary\\n2026-12-01T11:00:00Z,C:/evidencia/nota.txt,nota.txt,Hallazgo desde plugin YAML', encoding='utf-8')"
+output_format: csv
+output_glob: "*.csv"
+artifact_type: custom_yaml_artifact
+mapping:
+  timestamp_utc: ts
+  path: path
+  name: name
+  summary: summary
+

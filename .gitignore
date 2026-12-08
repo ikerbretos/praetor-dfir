@@ -1,0 +1,34 @@
+# Casos forenses y bases de datos locales (NUNCA subir al repositorio)
+cases/
+backend/cases/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+
+# Herramientas externas descargadas y logs locales
+tools/
+hindsight-temp/
+*.log
+
+# Secretos y configuración local
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# SO / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
