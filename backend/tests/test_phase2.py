@@ -27,13 +27,14 @@ def test_all_builtin_plugins_registered() -> None:
     statuses = plugin_registry.list_statuses()
     ids = {s["module_id"] for s in statuses}
     expected = {
-        "tsk_evidence", "kape", "mftecmd", "rbcmd", "lecmd", "jlecmd", "sbecmd",
+        "tsk_evidence", "mftecmd", "rbcmd", "lecmd", "jlecmd", "sbecmd",
         "recmd", "wxtcmd", "pecmd", "amcacheparser", "appcompatcache", "srumecmd",
         "evtxecmd", "photorec", "bulk_extractor", "hayabusa", "chainsaw", "yara",
         "hindsight", "firefox_native", "email_parser", "exiftool", "plaso",
-        "volatility3", "aleapp", "ileapp",
+        "volatility3", "aleapp", "ileapp", "linux_artifacts", "dissect_runner", "mac_apt",
     }
     assert expected.issubset(ids)
+    assert "kape" not in ids
 
 
 def test_ez_hayabusa_exif_vol_bulk_parsers(tmp_path: Path) -> None:

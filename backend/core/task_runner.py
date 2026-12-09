@@ -3,12 +3,16 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
+from datetime import datetime
+import logging
 import os
 import plistlib
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any
+import uuid
 
 from fastapi import WebSocket
 
@@ -33,10 +37,14 @@ IMAGE_EXTS = {".e01", ".ex01", ".dd", ".raw", ".img", ".001", ".vmdk", ".vhd"}
 
 
 class ConnectionManager:
-    """Administra conexiones WebSocket por case_id."""
+    """Administra conexiones WebSocket por canal (case_id o __global__)."""
 
     def __init__(self) -> None:
         self._connections: dict[str, list[WebSocket]] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
 
     async def connect(self, case_id: str, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -54,6 +62,10 @@ class ConnectionManager:
             except Exception:
                 self.disconnect(case_id, ws)
 
+    def emit_sync(self, channel: str, message: dict[str, Any]) -> None:
+        if self._loop and self._loop.is_running() and self._connections.get(channel):
+            asyncio.run_coroutine_threadsafe(self.broadcast(channel, message), self._loop)
+
 
 ws_manager = ConnectionManager()
 
@@ -62,39 +74,128 @@ _ANALYSIS_STATUS: dict[str, dict[str, Any]] = {}
 _STATUS_LOCK = threading.Lock()
 
 
+logger = logging.getLogger(__name__)
+
+
+def _hms_now() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _default_analysis_status(case_id: str) -> dict[str, Any]:
+    return {
+        "case_id": case_id,
+        "task_id": "",
+        "status": "idle",
+        "current_module": "",
+        "current_module_name": "",
+        "completed_modules": 0,
+        "total_modules": 0,
+        "total_artifacts": 0,
+        "started_at": "",
+        "finished_at": "",
+        "elapsed_seconds": 0.0,
+        "message": "",
+        "error_detail": "",
+        "module_states": {},
+        "events": [],
+    }
+
+
 def get_analysis_status(case_id: str) -> dict[str, Any]:
     with _STATUS_LOCK:
         st = _ANALYSIS_STATUS.get(case_id)
-        if st:
-            return dict(st)
-    return {
-        "case_id": case_id,
-        "status": "idle",
-        "current_module": "",
-        "completed_modules": 0,
-        "total_modules": 0,
-        "started_at": "",
-        "message": "",
-        "error_detail": "",
-    }
+        if not st:
+            return _default_analysis_status(case_id)
+        out = {
+            **st,
+            "module_states": {k: dict(v) for k, v in (st.get("module_states") or {}).items()},
+            "events": [dict(e) for e in (st.get("events") or [])],
+        }
+        started_mono = st.get("_started_mono")
+        if st.get("status") == "running" and isinstance(started_mono, (int, float)):
+            out["elapsed_seconds"] = round(max(0.0, time.perf_counter() - started_mono), 2)
+        out.pop("_started_mono", None)
+        return out
+
+
+def _append_task_event(case_id: str, message: str, level: str = "info") -> dict[str, str]:
+    ev = {"timestamp": _hms_now(), "level": level, "message": message}
+    with _STATUS_LOCK:
+        cur = _ANALYSIS_STATUS.setdefault(case_id, _default_analysis_status(case_id))
+        events = list(cur.get("events") or [])
+        events.append(ev)
+        cur["events"] = events[-200:]
+    return ev
+
+
+def _update_module_state(case_id: str, module_id: str, **updates: Any) -> dict[str, Any]:
+    with _STATUS_LOCK:
+        cur = _ANALYSIS_STATUS.setdefault(case_id, _default_analysis_status(case_id))
+        mstates = cur.setdefault("module_states", {})
+        entry = mstates.setdefault(
+            module_id,
+            {
+                "module_id": module_id,
+                "name": module_id,
+                "status": "queued",
+                "records_ingested": 0,
+                "elapsed_seconds": 0.0,
+                "error_message": "",
+                "skip_reason": "",
+            },
+        )
+        entry.update(updates)
+        return dict(entry)
+
+
+def init_analysis_task(
+    case_id: str,
+    task_id: str,
+    module_ids: list[str],
+    evidence_name: str = "",
+) -> dict[str, Any]:
+    """Inicializa sincrónicamente el estado de una tarea antes de lanzar el hilo en segundo plano."""
+    mstates: dict[str, dict[str, Any]] = {}
+    for mid in module_ids:
+        plug = plugin_registry.get(mid)
+        mstates[mid] = {
+            "module_id": mid,
+            "name": plug.name if plug else mid,
+            "status": "queued",
+            "records_ingested": 0,
+            "elapsed_seconds": 0.0,
+            "error_message": "",
+            "skip_reason": "",
+        }
+    ev_label = f" sobre {evidence_name}" if evidence_name else ""
+    init_ev = {"timestamp": _hms_now(), "level": "info", "message": f"Cola iniciada ({len(module_ids)} módulos){ev_label}"}
+    with _STATUS_LOCK:
+        _ANALYSIS_STATUS[case_id] = {
+            "case_id": case_id,
+            "task_id": task_id,
+            "status": "running",
+            "current_module": "",
+            "current_module_name": "",
+            "completed_modules": 0,
+            "total_modules": len(module_ids),
+            "total_artifacts": 0,
+            "started_at": utc_now_iso(),
+            "finished_at": "",
+            "elapsed_seconds": 0.0,
+            "_started_mono": time.perf_counter(),
+            "message": f"Iniciando análisis (0/{len(module_ids)})...",
+            "error_detail": "",
+            "module_states": mstates,
+            "events": [init_ev],
+        }
+    return get_analysis_status(case_id)
 
 
 def _set_analysis_status(case_id: str, **updates: Any) -> dict[str, Any]:
     with _STATUS_LOCK:
-        cur = _ANALYSIS_STATUS.setdefault(
-            case_id,
-            {
-                "case_id": case_id,
-                "status": "idle",
-                "current_module": "",
-                "completed_modules": 0,
-                "total_modules": 0,
-                "started_at": "",
-                "message": "",
-                "error_detail": "",
-            },
-        )
+        cur = _ANALYSIS_STATUS.setdefault(case_id, _default_analysis_status(case_id))
         cur.update(updates)
+        return dict(cur)
         return dict(cur)
 
 
@@ -454,24 +555,34 @@ def run_modules_parallel(
     evidence_id: str | None = None,
     max_workers: int = 4,
     loop: asyncio.AbstractEventLoop | None = None,
+    task_id: str | None = None,
 ) -> dict[str, Any]:
     """Ejecuta módulos compatibles en paralelo, omitiendo limpiamente (skipped) los incompatibles."""
+    task_id = task_id or uuid.uuid4().hex[:10]
+    t_task_start = time.perf_counter()
 
     def emit(payload: dict[str, Any]) -> None:
+        enriched = {"task_id": task_id, "case_id": case_id, **payload}
         if loop and loop.is_running():
-            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(case_id, payload), loop)
+            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(case_id, enriched), loop)
+        else:
+            ws_manager.emit_sync(case_id, enriched)
 
-    _set_analysis_status(
-        case_id,
-        status="running",
-        current_module="",
-        completed_modules=0,
-        total_modules=len(module_ids),
-        started_at=utc_now_iso(),
-        message=f"Iniciando análisis (0/{len(module_ids)})...",
-        error_detail="",
+    with _STATUS_LOCK:
+        cur_existing = _ANALYSIS_STATUS.get(case_id)
+        already_init = bool(cur_existing and cur_existing.get("task_id") == task_id)
+    if not already_init:
+        init_analysis_task(case_id, task_id, module_ids, evidence_name=evidence_path.name)
+
+    emit(
+        {
+            "type": "task_started",
+            "modules": module_ids,
+            "evidence_name": evidence_path.name,
+            "timestamp_utc": utc_now_iso(),
+            "status_snapshot": get_analysis_status(case_id),
+        }
     )
-    emit({"type": "task_started", "case_id": case_id, "modules": module_ids, "timestamp_utc": utc_now_iso()})
 
     os_profile = OSProfiler.profile(evidence_path)
     if os_profile.os_family != "unknown":
@@ -487,9 +598,11 @@ def run_modules_parallel(
         m not in ("tsk_evidence", "dissect_runner", "mac_apt") for m in module_ids
     )
     if needs_extract:
-        _set_analysis_status(case_id, current_module="pre_extract_image", message="Extrayendo artefactos de la imagen...")
-        emit({"type": "module_started", "module_id": "pre_extract_image", "timestamp_utc": utc_now_iso()})
+        ev_log = _append_task_event(case_id, f"Extrayendo artefactos clave de {evidence_path.name}...")
+        _set_analysis_status(case_id, current_module="pre_extract_image", current_module_name="Pre-extracción de imagen", message="Extrayendo artefactos de la imagen...")
+        emit({"type": "module_started", "module_id": "pre_extract_image", "module_name": "Pre-extracción de imagen", "event": ev_log, "timestamp_utc": utc_now_iso()})
         target_extract = case_db_path.parent / "extracted" / (evidence_id or evidence_path.stem)
+        t_ext = time.perf_counter()
         try:
             extracted_dir = extract_key_artifacts_from_image(
                 evidence_path,
@@ -501,6 +614,8 @@ def run_modules_parallel(
             if target_os == "unknown" and extracted_files > 0:
                 os_info = detect_evidence_os(extracted_dir, case_db_path)
                 target_os = os_info["target_os"]
+            ext_dt = round(time.perf_counter() - t_ext, 2)
+            ev_done = _append_task_event(case_id, f"Pre-extracción completada: {extracted_files} archivos en {ext_dt}s")
             emit(
                 {
                     "type": "module_finished",
@@ -509,12 +624,13 @@ def run_modules_parallel(
                         "success": True,
                         "records_ingested": extracted_files,
                     },
+                    "event": ev_done,
                     "timestamp_utc": utc_now_iso(),
                 }
             )
         except Exception as exc:
             err_msg = str(exc)
-            print(f"[pre_extract_image] ERROR en {evidence_path}: {err_msg}", file=sys.stderr)
+            logger.error("[pre_extract_image] ERROR en %s: %s", evidence_path, err_msg)
             log_audit_event(
                 case_db_path,
                 actor,
@@ -523,6 +639,7 @@ def run_modules_parallel(
                 details={"error": err_msg, "evidence": str(evidence_path)},
                 status="error",
             )
+            ev_err = _append_task_event(case_id, f"Error en pre-extracción: {err_msg}", level="error")
             emit(
                 {
                     "type": "module_finished",
@@ -531,42 +648,48 @@ def run_modules_parallel(
                         "success": False,
                         "error_message": err_msg,
                     },
+                    "event": ev_err,
                     "timestamp_utc": utc_now_iso(),
                 }
             )
 
-    results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_map = {}
-        for mid in module_ids:
-            plugin = plugin_registry.get(mid)
-            if not plugin:
-                results.append({"module_id": mid, "success": True, "skipped": True, "skip_reason": "Módulo no registrado"})
-                continue
+    def _run_module_tracked(
+        mid: str,
+        plugin: Any,
+        target_path: Path,
+        saved_exe: str | None,
+    ) -> tuple[dict[str, Any], float]:
+        t_mod = time.perf_counter()
+        mod_name = plugin.name or mid
+        _update_module_state(case_id, mid, status="running", name=mod_name)
+        _set_analysis_status(case_id, current_module=mid, current_module_name=mod_name, message=f"Ejecutando {mod_name}...")
+        ev_start = _append_task_event(case_id, f"Iniciando {mod_name} sobre {target_path.name}...")
+        emit(
+            {
+                "type": "module_started",
+                "module_id": mid,
+                "module_name": mod_name,
+                "event": ev_start,
+                "timestamp_utc": utc_now_iso(),
+            }
+        )
+        def _mod_progress(msg_text: str) -> None:
+            level = "warn" if msg_text.startswith("[AVISO]") else "info"
+            ev_prog = _append_task_event(case_id, msg_text, level=level)
+            _set_analysis_status(case_id, message=msg_text)
+            emit(
+                {
+                    "type": "module_progress",
+                    "module_id": mid,
+                    "module_name": mod_name,
+                    "event": ev_prog,
+                    "status_snapshot": get_analysis_status(case_id),
+                    "timestamp_utc": utc_now_iso(),
+                }
+            )
 
-            if host_os not in plugin.supported_host_os:
-                reason = f"Omitido: {mid} solo soporta host {plugin.supported_host_os} (host actual: {host_os})."
-                log_audit_event(case_db_path, actor, "module_skipped", mid, details={"reason": reason}, status="skipped")
-                res_dict = {"module_id": mid, "success": True, "skipped": True, "skip_reason": reason}
-                results.append(res_dict)
-                emit({"type": "module_finished", "result": res_dict, "timestamp_utc": utc_now_iso()})
-                continue
-
-            if target_os != "unknown" and "any" not in plugin.supported_target_os and target_os not in plugin.supported_target_os:
-                reason = f"Omitido: {mid} es para evidencias {plugin.supported_target_os} (evidencia detectada: {target_os})."
-                log_audit_event(case_db_path, actor, "module_skipped", mid, details={"reason": reason}, status="skipped")
-                res_dict = {"module_id": mid, "success": True, "skipped": True, "skip_reason": reason}
-                results.append(res_dict)
-                emit({"type": "module_finished", "result": res_dict, "timestamp_utc": utc_now_iso()})
-                continue
-
-            target_path = evidence_path if mid in ("tsk_evidence", "dissect_runner", "mac_apt") else (extracted_dir or evidence_path)
-            saved_exe = get_saved_tool_path(plugin_registry, mid)
-            st_cur = get_analysis_status(case_id)
-            _set_analysis_status(case_id, current_module=mid, message=f"Analizando: {mid} ({st_cur['completed_modules']}/{len(module_ids)})...")
-            emit({"type": "module_started", "module_id": mid, "timestamp_utc": utc_now_iso()})
-            fut = executor.submit(
-                plugin.run,
+        try:
+            res = plugin.run(
                 case_db_path=case_db_path,
                 evidence_path=target_path,
                 output_dir=output_dir,
@@ -574,21 +697,110 @@ def run_modules_parallel(
                 evidence_id=evidence_id,
                 custom_path=saved_exe,
                 target_os=target_os,
+                progress_cb=_mod_progress,
             )
-            future_map[fut] = mid
+            res_dict = asdict(res)
+        except Exception as exc:
+            logger.exception("Fallo ejecutando módulo %s", mid)
+            res_dict = {"module_id": mid, "success": False, "records_ingested": 0, "error_message": str(exc)}
+        dt = round(time.perf_counter() - t_mod, 2)
+        return res_dict, dt
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_map: dict[Any, tuple[str, str]] = {}
+        for mid in module_ids:
+            plugin = plugin_registry.get(mid)
+            if not plugin:
+                res_dict = {"module_id": mid, "success": True, "skipped": True, "skip_reason": "Módulo no registrado"}
+                _update_module_state(case_id, mid, status="skipped", skip_reason=res_dict["skip_reason"])
+                _append_task_event(case_id, f"Omitido {mid}: módulo no registrado", level="warn")
+                results.append(res_dict)
+                with _STATUS_LOCK:
+                    cur = _ANALYSIS_STATUS.get(case_id)
+                    if cur:
+                        cur["completed_modules"] = int(cur.get("completed_modules") or 0) + 1
+                emit({"type": "module_finished", "result": res_dict, "status_snapshot": get_analysis_status(case_id), "timestamp_utc": utc_now_iso()})
+                continue
+
+            mod_name = plugin.name or mid
+            if host_os not in plugin.supported_host_os:
+                reason = f"Omitido: {mid} solo soporta host {plugin.supported_host_os} (host actual: {host_os})."
+                log_audit_event(case_db_path, actor, "module_skipped", mid, details={"reason": reason}, status="skipped")
+                res_dict = {"module_id": mid, "success": True, "skipped": True, "skip_reason": reason}
+                _update_module_state(case_id, mid, status="skipped", name=mod_name, skip_reason=reason)
+                ev_skip = _append_task_event(case_id, f"Omitido {mod_name}: {reason}", level="warn")
+                results.append(res_dict)
+                with _STATUS_LOCK:
+                    cur = _ANALYSIS_STATUS.get(case_id)
+                    if cur:
+                        cur["completed_modules"] = int(cur.get("completed_modules") or 0) + 1
+                emit({"type": "module_finished", "result": res_dict, "event": ev_skip, "status_snapshot": get_analysis_status(case_id), "timestamp_utc": utc_now_iso()})
+                continue
+
+            if target_os != "unknown" and "any" not in plugin.supported_target_os and target_os not in plugin.supported_target_os:
+                reason = f"Omitido: {mid} es para evidencias {plugin.supported_target_os} (evidencia detectada: {target_os})."
+                log_audit_event(case_db_path, actor, "module_skipped", mid, details={"reason": reason}, status="skipped")
+                res_dict = {"module_id": mid, "success": True, "skipped": True, "skip_reason": reason}
+                _update_module_state(case_id, mid, status="skipped", name=mod_name, skip_reason=reason)
+                ev_skip = _append_task_event(case_id, f"Omitido {mod_name}: {reason}", level="warn")
+                results.append(res_dict)
+                with _STATUS_LOCK:
+                    cur = _ANALYSIS_STATUS.get(case_id)
+                    if cur:
+                        cur["completed_modules"] = int(cur.get("completed_modules") or 0) + 1
+                emit({"type": "module_finished", "result": res_dict, "event": ev_skip, "status_snapshot": get_analysis_status(case_id), "timestamp_utc": utc_now_iso()})
+                continue
+
+            target_path = evidence_path if mid in ("tsk_evidence", "dissect_runner", "mac_apt") else (extracted_dir or evidence_path)
+            saved_exe = get_saved_tool_path(plugin_registry, mid)
+            fut = executor.submit(_run_module_tracked, mid, plugin, target_path, saved_exe)
+            future_map[fut] = (mid, mod_name)
 
         for fut in as_completed(future_map):
-            mid = future_map[fut]
+            mid, mod_name = future_map[fut]
             try:
-                res = fut.result()
-                res_dict = asdict(res)
+                res_dict, dt = fut.result()
             except Exception as exc:
-                res_dict = {"module_id": mid, "success": False, "error_message": str(exc)}
+                res_dict = {"module_id": mid, "success": False, "records_ingested": 0, "error_message": str(exc)}
+                dt = 0.0
             results.append(res_dict)
-            st_cur = get_analysis_status(case_id)
-            done_n = st_cur["completed_modules"] + 1
-            _set_analysis_status(case_id, completed_modules=done_n)
-            emit({"type": "module_finished", "result": res_dict, "timestamp_utc": utc_now_iso()})
+            rec_count = int(res_dict.get("records_ingested") or 0)
+            if res_dict.get("skipped"):
+                st_label = "skipped"
+                ev_fin = _append_task_event(case_id, f"Omitido {mod_name}: {res_dict.get('skip_reason') or 'Sin artefactos'}", level="warn")
+            elif res_dict.get("success", True):
+                st_label = "completed"
+                ev_fin = _append_task_event(case_id, f"Completado {mod_name}: {rec_count} artefactos guardados en {dt}s", level="ok")
+            else:
+                st_label = "error"
+                ev_fin = _append_task_event(case_id, f"Error en {mod_name}: {res_dict.get('error_message') or 'Fallo desconocido'}", level="error")
+
+            _update_module_state(
+                case_id,
+                mid,
+                status=st_label,
+                name=mod_name,
+                records_ingested=rec_count,
+                elapsed_seconds=dt,
+                error_message=str(res_dict.get("error_message") or ""),
+                skip_reason=str(res_dict.get("skip_reason") or ""),
+            )
+            with _STATUS_LOCK:
+                cur = _ANALYSIS_STATUS.get(case_id)
+                if cur:
+                    cur["completed_modules"] = int(cur.get("completed_modules") or 0) + 1
+                    cur["total_artifacts"] = int(cur.get("total_artifacts") or 0) + rec_count
+            emit(
+                {
+                    "type": "module_finished",
+                    "result": res_dict,
+                    "elapsed_seconds": dt,
+                    "event": ev_fin,
+                    "status_snapshot": get_analysis_status(case_id),
+                    "timestamp_utc": utc_now_iso(),
+                }
+            )
 
     alerts: list[Any] = []
     corr_error = ""
@@ -620,13 +832,19 @@ def run_modules_parallel(
         )
 
     total_ingested = sum(int(r.get("records_ingested") or 0) for r in results)
+    total_elapsed = round(time.perf_counter() - t_task_start, 2)
     final_status = "error" if had_errors else "completed"
-    final_msg = f"Análisis finalizado con errores: {error_detail}" if had_errors else "Análisis completado"
+    final_msg = f"Ejecución finalizada con errores: {error_detail}" if had_errors else f"Ejecución finalizada: {total_ingested} artefactos extraídos en {total_elapsed}s"
+    final_ev = _append_task_event(case_id, final_msg, level="error" if had_errors else "ok")
     _set_analysis_status(
         case_id,
         status=final_status,
         current_module="",
+        current_module_name="",
         completed_modules=len(module_ids),
+        total_artifacts=total_ingested,
+        finished_at=utc_now_iso(),
+        elapsed_seconds=total_elapsed,
         message=final_msg,
         error_detail=error_detail,
     )
@@ -636,19 +854,31 @@ def run_modules_parallel(
                 "UPDATE cases SET status = ? WHERE case_id = ?",
                 ("Error" if had_errors else "Analizado", case_id),
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("No se pudo actualizar estado del caso %s: %s", case_id, exc)
+
+    snapshot = get_analysis_status(case_id)
     emit(
         {
             "type": "task_completed",
-            "case_id": case_id,
             "status": final_status,
             "error_detail": error_detail,
             "total_artifacts": total_ingested,
+            "elapsed_seconds": total_elapsed,
             "results": results,
             "alerts_generated": len(alerts),
             "target_os": target_os,
+            "event": final_ev,
+            "status_snapshot": snapshot,
             "timestamp_utc": utc_now_iso(),
         }
     )
-    return {"results": results, "alerts_generated": len(alerts), "target_os": target_os, "status": final_status}
+    return {
+        "task_id": task_id,
+        "results": results,
+        "total_artifacts": total_ingested,
+        "elapsed_seconds": total_elapsed,
+        "alerts_generated": len(alerts),
+        "target_os": target_os,
+        "status": final_status,
+    }

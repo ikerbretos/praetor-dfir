@@ -68,6 +68,105 @@ export interface PluginStatus {
   resolved_path: string;
   version: string;
   is_enabled: boolean;
+  github_repo?: string;
+  asset_pattern?: string;
+  install_method?: string;
+  supported_host_os?: string[];
+  supported_target_os?: string[];
+}
+
+export interface ModuleStatusItem extends PluginStatus {
+  installed: boolean;
+  installed_version: string;
+  installed_version_short?: string;
+  latest_version: string;
+  latest_version_short?: string;
+  update_available: boolean;
+  can_install: boolean;
+  host_supported: boolean;
+  install_hint_windows: string;
+  install_hint_linux: string;
+  release_error?: string;
+}
+
+export interface ModulesStatusResponse {
+  host_os: string;
+  total: number;
+  installed_count: number;
+  updates_count: number;
+  modules: ModuleStatusItem[];
+}
+
+export interface ModuleInstallProgressEvent {
+  type: "module_install_progress";
+  module_id: string;
+  status: "downloading" | "extracting" | "completed" | "error";
+  progress: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message: string;
+  installed_version?: string;
+  timestamp_utc: string;
+}
+
+export interface BatchInstallProgressEvent {
+  type: "batch_install_progress";
+  running: boolean;
+  step: string;
+  progress: number;
+  current_module: string;
+  current_name: string;
+  current_index: number;
+  total_count: number;
+  completed_count: number;
+  success_count: number;
+  error_count: number;
+  timestamp_utc: string;
+}
+
+export interface ModuleRunStateItem {
+  module_id: string;
+  name: string;
+  status: "queued" | "running" | "completed" | "skipped" | "error";
+  records_ingested: number;
+  elapsed_seconds: number;
+  error_message: string;
+  skip_reason: string;
+}
+
+export interface AnalysisTaskEvent {
+  timestamp: string;
+  level: string;
+  message: string;
+}
+
+export interface AnalysisStatusResponse {
+  case_id: string;
+  task_id: string;
+  status: "idle" | "running" | "completed" | "error";
+  current_module: string;
+  current_module_name?: string;
+  completed_modules: number;
+  total_modules: number;
+  total_artifacts: number;
+  started_at: string;
+  finished_at?: string;
+  elapsed_seconds: number;
+  message: string;
+  error_detail?: string;
+  module_states: Record<string, ModuleRunStateItem>;
+  events: AnalysisTaskEvent[];
+}
+
+export interface SystemUpdateCheckResponse {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  published_at: string;
+  release_notes: string;
+  error?: string;
+  checked_at: string;
 }
 
 
@@ -222,7 +321,7 @@ export const api = {
   registerEvidence: (caseId: string, data: Record<string, string>) =>
     req<EvidenceItem>(`/api/cases/${caseId}/evidences`, { method: "POST", body: JSON.stringify(data) }),
   getAuditLogs: (caseId: string) => req<Record<string, unknown>[]>(`/api/cases/${caseId}/audit?limit=50`),
-  getAnalysisStatus: (caseId: string) => req<{ case_id: string; status: "idle" | "running" | "completed" | "error"; current_module: string; completed_modules: number; total_modules: number; started_at: string; message: string; error_detail?: string }>(`/api/cases/${caseId}/analysis-status`),
+  getAnalysisStatus: (caseId: string) => req<AnalysisStatusResponse>(`/api/cases/${caseId}/analysis-status`),
   getFilesystemTree: (caseId: string, evidenceId = "", path = "/") => {
     const sp = new URLSearchParams({ path });
     if (evidenceId && evidenceId !== "all") sp.set("evidence_id", evidenceId);
@@ -267,16 +366,24 @@ export const api = {
   deleteBookmark: (caseId: string, id: number) =>
     req<void>(`/api/cases/${caseId}/bookmarks/${id}`, { method: "DELETE" }),
   listModules: () => req<PluginStatus[]>("/api/modules"),
-  getToolsStatus: () => req<{ host_os: string; tools: { module_id: string; name: string; description: string; supported_host_os: string[]; supported_target_os: string[]; installed: boolean; resolved_path: string; version: string; download_url: string; install_hint: string }[] }>("/api/modules/tools/status"),
+  getModulesStatus: () => req<ModulesStatusResponse>("/api/modules/status"),
+  checkModuleUpdates: () => req<ModulesStatusResponse>("/api/modules/check-updates", { method: "POST" }),
+  installModule: (moduleId: string) => req<{ status: string; module_id: string }>(`/api/modules/${encodeURIComponent(moduleId)}/install`, { method: "POST" }),
+  installAllModules: () => req<{ status: string; queued?: string[]; total?: number }>("/api/modules/install-all", { method: "POST" }),
+  installModulesBatch: (module_ids: string[]) => req<{ status: string; queued: string[]; total: number }>("/api/modules/install-batch", { method: "POST", body: JSON.stringify({ module_ids }) }),
+  checkSystemUpdate: (force = false) => req<SystemUpdateCheckResponse>(`/api/system/update-check${force ? "?force=true" : ""}`),
+  getGithubSettings: () => req<{ github_token: string; has_token: boolean }>("/api/settings/github"),
+  updateGithubSettings: (github_token: string) => req<{ github_token: string; has_token: boolean }>("/api/settings/github", { method: "PUT", body: JSON.stringify({ github_token }) }),
+  getToolsStatus: () => req<{ host_os: string; tools: { module_id: string; name: string; description: string; supported_host_os: string[]; supported_target_os: string[]; installed: boolean; resolved_path: string; version: string; installed_version?: string; latest_version?: string; update_available?: boolean; can_install?: boolean; install_method?: string; github_repo?: string; download_url: string; install_hint: string }[] }>("/api/modules/tools/status"),
   reloadModules: () => req<{ reloaded: string[]; count: number }>("/api/modules/reload", { method: "POST" }),
   scanTools: () => req<{ scanned_files: number; updated_modules: string[]; installed_count: number }>("/api/modules/tools/auto-scan", { method: "POST" }),
   autoInstallTools: () => req<{ status: string }>("/api/modules/tools/auto-install", { method: "POST" }),
-  getInstallStatus: () => req<{ running: boolean; step: string; progress: number; logs: string[]; installed_count: number }>("/api/modules/tools/install-status"),
+  getInstallStatus: () => req<{ running: boolean; step: string; progress: number; logs: string[]; installed_count: number; current_module?: string; current_name?: string; current_index?: number; total_count?: number; completed_count?: number; success_count?: number; error_count?: number; modules?: Record<string, ModuleInstallProgressEvent> }>("/api/modules/tools/install-status"),
   uploadCustomYaml: (filename: string, content: string) => req<{ status: string; module_id: string }>("/api/modules/custom/upload", { method: "POST", body: JSON.stringify({ filename, content }) }),
   configureModule: (moduleId: string, executable_path: string, is_enabled = true) =>
     req<PluginStatus>(`/api/modules/${moduleId}/config`, { method: "PUT", body: JSON.stringify({ executable_path, is_enabled }) }),
   runModules: (caseId: string, data: { evidence_path?: string; evidence_id?: string; selected_modules: string[]; actor: string }) =>
-    req<{ status: string; selected_modules: string[] }>(`/api/cases/${caseId}/run-modules`, { method: "POST", body: JSON.stringify(data) }),
+    req<{ status: string; task_id: string; selected_modules: string[] }>(`/api/cases/${caseId}/run-modules`, { method: "POST", body: JSON.stringify(data) }),
   correlateCase: (caseId: string) => req<{ alerts_generated: number }>(`/api/cases/${caseId}/correlate`, { method: "POST" }),
   generateAiSummary: (caseId: string, data: Record<string, string>) =>
     req<{ text: string; backend_used: string; warning?: string }>(`/api/cases/${caseId}/reports/ai-summary`, { method: "POST", body: JSON.stringify(data) }),
@@ -589,4 +696,36 @@ export interface MediaMetadataResponse {
   exif: Record<string, string>;
   gps: { lat: number; lon: number } | null;
   extractor: string;
+}
+
+const EMAIL_EXT_MAP: Record<string, string> = {
+  ".pst": "outlook_pst",
+  ".ost": "outlook_ost",
+  ".msg": "outlook_msg",
+  ".eml": "email_eml",
+  ".emlx": "email_emlx",
+  ".mbox": "email_mbox",
+  ".olm": "outlook_olm",
+};
+
+export function inferEvidenceType(nameOrPath: string, isDir = false): string {
+  if (isDir) return "folder";
+  const lower = nameOrPath.trim().toLowerCase();
+  for (const [ext, typeName] of Object.entries(EMAIL_EXT_MAP)) {
+    if (lower.endsWith(ext)) return typeName;
+  }
+  if (lower.endsWith(".e01") || lower.endsWith(".ex01")) return "E01";
+  if (lower.endsWith(".aff4")) return "AFF4";
+  if (lower.endsWith(".vmdk")) return "VMDK";
+  if (lower.endsWith(".vhdx")) return "VHDX";
+  if (lower.endsWith(".mem") || lower.endsWith(".dmp")) return "memory_dump";
+  return "raw";
+}
+
+export function isEmailEvidence(ev: Pick<EvidenceItem, "evidence_type" | "source_path" | "name"> | undefined | null): boolean {
+  if (!ev) return false;
+  const emailTypes = new Set(Object.values(EMAIL_EXT_MAP));
+  if (emailTypes.has((ev.evidence_type || "").toLowerCase())) return true;
+  const combined = `${ev.source_path || ""} ${ev.name || ""}`.toLowerCase();
+  return Object.keys(EMAIL_EXT_MAP).some((ext) => combined.trim().endsWith(ext) || ev.name?.toLowerCase().endsWith(ext));
 }

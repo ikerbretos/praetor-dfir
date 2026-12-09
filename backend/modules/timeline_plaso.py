@@ -16,12 +16,18 @@ from backend.modules.common import (
 class PlasoPlugin(ForensicPlugin):
     report_category = "Súper Línea de Tiempo (Plaso)"
     report_priority = 3
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "plaso"
     name = "Plaso (Super Timeline)"
     category = "timeline"
     description = "Generación de súper línea de tiempo multiplataforma con log2timeline y psort."
     executable_name = "log2timeline.exe"
-    download_url = "https://plaso.readthedocs.io/"
+    download_url = ""
+    github_repo = "log2timeline/plaso"
+    install_method = "github"
+    asset_pattern = r"plaso-.*\.(zip|tar\.gz)$"
+    asset_patterns = {"any": r"plaso-.*\.(zip|tar\.gz)$"}
     version_args = ["--version"]
 
     def run(

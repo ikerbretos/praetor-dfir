@@ -262,7 +262,12 @@ def get_email_detail(case_id: str, email_id: int) -> dict[str, Any]:
     ]
 
     body_text = str(raw.get("body_excerpt") or "")
-    body_html = _sanitize_html_for_viewer(f"<pre style='font-family:sans-serif;white-space:pre-wrap'>{html_lib.escape(body_text)}</pre>")
+    raw_html_body = str(raw.get("body_html") or "")
+    body_html = (
+        _sanitize_html_for_viewer(raw_html_body)
+        if raw_html_body
+        else _sanitize_html_for_viewer(f"<pre style='font-family:sans-serif;white-space:pre-wrap'>{html_lib.escape(body_text)}</pre>")
+    )
 
     return {
         "id": row["id"],

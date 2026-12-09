@@ -14,32 +14,32 @@ class DissectRunnerPlugin(ForensicPlugin):
     category = "dissect"
     description = "Inspección multiplataforma con Fox-IT dissect.target sobre imágenes .E01/.dd o sistemas montados (sistema, usuarios, logs)."
     executable_name = "dissect.target"
-    download_url = "https://github.com/fox-it/dissect.target"
+    download_url = ""
+    github_repo = "fox-it/dissect.target"
+    install_method = "pip"
+    pip_package = "dissect.target"
     report_category = "Información del Sistema"
     report_priority = 2
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["any"]
 
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
         try:
+            import importlib.metadata as importlib_meta
             import dissect.target  # type: ignore  # noqa: F401
             ok = True
-            ver = "dissect.target instalado (Python puro)"
+            try:
+                ver = importlib_meta.version("dissect.target")
+            except Exception:
+                ver = "dissect.target instalado (Python puro)"
         except ImportError:
             ok = False
             ver = ""
-        return PluginStatus(
-            module_id=self.module_id,
-            name=self.name,
-            category=self.category,
-            description=self.description,
-            executable_name="dissect.target",
-            download_url=self.download_url,
+        return self._build_status(
             is_available=ok,
             resolved_path="dissect.target" if ok else "",
             version=ver,
-            supported_host_os=list(self.supported_host_os),
-            supported_target_os=list(self.supported_target_os),
+            executable_name="dissect.target",
             install_hint_windows="pip install dissect.target",
             install_hint_linux="pip install dissect.target",
         )

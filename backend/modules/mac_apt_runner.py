@@ -10,12 +10,13 @@ import subprocess
 import sys
 from typing import Any
 
+from backend.core.config import settings
 from backend.core.database import get_case_db
 from backend.core.taxonomy import classify_artifact
 from backend.modules.base import ForensicPlugin, PluginRunResult, PluginStatus
-from backend.modules.common import finish_module_run, insert_artifacts_batch, start_module_run
+from backend.modules.common import finish_module_run, hidden_subprocess_kwargs, insert_artifacts_batch, start_module_run
 
-DEFAULT_MAC_APT_PATH = Path(__file__).resolve().parents[2] / "tools" / "mac_apt" / "mac_apt.py"
+DEFAULT_MAC_APT_PATH = settings.tools_dir / "mac_apt" / "mac_apt.py"
 
 STABLE_MAC_APT_PLUGINS = [
     "BASICINFO",
@@ -173,13 +174,17 @@ class MacAptPlugin(ForensicPlugin):
     category = "macos"
     description = "Motor oficial macOS (ydkhatri/mac_apt) para HFS+/APFS (.E01, .dd, .dmg o montado): Safari, Trash, Spotlight, FSEvents, Usuarios, Autostart y Red."
     executable_name = "mac_apt.py"
-    download_url = "https://github.com/ydkhatri/mac_apt"
+    download_url = ""
+    github_repo = "ydkhatri/mac_apt"
+    install_method = "github"
+    asset_pattern = r"mac_apt.*\.(zip|tar\.gz)$"
+    asset_patterns = {"any": r"mac_apt.*\.(zip|tar\.gz)$"}
     report_category = "Artefactos macOS"
     report_priority = 2
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["macos"]
-    install_hint_windows = "Colocar en tools/mac_apt/ e instalar dependencias en Python"
-    install_hint_linux = "git clone https://github.com/ydkhatri/mac_apt tools/mac_apt && pip install -r tools/mac_apt/requirements.txt"
+    install_hint_windows = "Instalar automáticamente en tools/mac_apt/ desde Módulos Forenses"
+    install_hint_linux = "Instalar automáticamente en tools/mac_apt/ desde Módulos Forenses"
 
     def _resolve_script(self, custom_path: str | None = None) -> Path | None:
         if custom_path:
@@ -188,6 +193,9 @@ class MacAptPlugin(ForensicPlugin):
                 return p
             if p.is_dir() and (p / "mac_apt.py").is_file():
                 return p / "mac_apt.py"
+        candidate = settings.tools_dir / "mac_apt" / "mac_apt.py"
+        if candidate.is_file():
+            return candidate
         if DEFAULT_MAC_APT_PATH.is_file():
             return DEFAULT_MAC_APT_PATH
         return None
@@ -195,20 +203,10 @@ class MacAptPlugin(ForensicPlugin):
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
         script = self._resolve_script(custom_path)
         ok = script is not None
-        return PluginStatus(
-            module_id=self.module_id,
-            name=self.name,
-            category=self.category,
-            description=self.description,
-            executable_name=self.executable_name,
-            download_url=self.download_url,
+        return self._build_status(
             is_available=ok,
             resolved_path=str(script) if script else "",
             version="mac_apt instalado" if ok else "",
-            supported_host_os=list(self.supported_host_os),
-            supported_target_os=list(self.supported_target_os),
-            install_hint_windows=self.install_hint_windows,
-            install_hint_linux=self.install_hint_linux,
         )
 
     def run(
@@ -282,6 +280,7 @@ class MacAptPlugin(ForensicPlugin):
                 text=True,
                 timeout=600,
                 check=False,
+                **hidden_subprocess_kwargs(),
             )
             db_file = next(mac_out.rglob("mac_apt.db"), None)
             if db_file is None:
@@ -304,6 +303,7 @@ class MacAptPlugin(ForensicPlugin):
                     text=True,
                     timeout=600,
                     check=False,
+                    **hidden_subprocess_kwargs(),
                 )
                 db_file = next(mac_out.rglob("mac_apt.db"), None)
 

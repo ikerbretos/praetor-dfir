@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.cases import router as cases_router
-from backend.api.modules import router as modules_router
+from backend.api.modules import router as modules_router, system_router as system_modules_router
 from backend.api.emails import router as emails_router
 from backend.api.connections import router as connections_router
 from backend.api.filesystem import router as filesystem_router
@@ -18,7 +18,7 @@ from backend.core.database import init_global_db
 
 init_global_db()
 from backend.core.tool_installer import auto_discover_tools
-auto_discover_tools()
+auto_discover_tools(probe_versions=False)
 
 app = FastAPI(
     title=settings.app_name,
@@ -36,6 +36,7 @@ app.add_middleware(
 
 app.include_router(cases_router)
 app.include_router(modules_router)
+app.include_router(system_modules_router)
 
 @app.get("/api/tools/status")
 def alias_tools_status():

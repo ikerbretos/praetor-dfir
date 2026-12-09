@@ -335,11 +335,13 @@ class EvidenceTSKPlugin(ForensicPlugin):
     category = "filesystem"
     description = "Acceso no destructivo directo a imágenes .E01/.dd/.raw (pyewf + pytsk3) o carpetas montadas."
     executable_name = "python"
-    download_url = "https://github.com/py4n6/pytsk"
+    download_url = ""
+    github_repo = "py4n6/pytsk"
+    install_method = "builtin"
     report_category = "Sistema de Archivos"
     report_priority = 3
     is_raw_filesystem = True
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["any"]
     install_hint_windows = "pip install pytsk3 pyewf-python"
     install_hint_linux = "pip install pytsk3 libewf-python"
@@ -357,20 +359,11 @@ class EvidenceTSKPlugin(ForensicPlugin):
             if not missing
             else f"Faltan librerías para imágenes: {', '.join(missing)} (solo modo carpeta disponible)"
         )
-        return PluginStatus(
-            module_id=self.module_id,
-            name=self.name,
-            category=self.category,
-            description=self.description,
-            executable_name="pytsk3+pyewf",
-            download_url=self.download_url,
+        return self._build_status(
             is_available=True,
             resolved_path="pytsk3",
             version=ver,
-            supported_host_os=self.supported_host_os,
-            supported_target_os=self.supported_target_os,
-            install_hint_windows=self.install_hint_windows,
-            install_hint_linux=self.install_hint_linux,
+            executable_name="pytsk3+pyewf",
         )
 
     def run(

@@ -1,13 +1,16 @@
 """Registro central de plugins forenses y configuración de herramientas CLI."""
 
 from dataclasses import asdict
+import json
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from backend.core.audit import utc_now_iso
 from backend.core.config import settings
 from backend.core.database import get_global_db, init_global_db
-from backend.modules.base import ForensicPlugin
+from backend.modules.base import ForensicPlugin, invalidate_which_cache
 
 
 class PluginRegistry:
@@ -16,28 +19,67 @@ class PluginRegistry:
     def __init__(self, global_db_path: Path | None = None) -> None:
         self._plugins: dict[str, ForensicPlugin] = {}
         self.global_db_path = global_db_path or settings.global_db_path
+        self._manifest_cache: tuple[int, dict[str, Any]] = (-1, {})
+        self._status_cache: tuple[float, tuple[Any, ...], list[dict[str, Any]]] | None = None
+        self._lock = threading.Lock()
         init_global_db(self.global_db_path)
+
+    def invalidate_cache(self) -> None:
+        with self._lock:
+            self._status_cache = None
+            self._manifest_cache = (-1, {})
+        invalidate_which_cache()
+
+    def _read_manifest_cached(self) -> dict[str, Any]:
+        mpath = settings.tools_dir / "modules_manifest.json"
+        if not mpath.is_file():
+            return {}
+        try:
+            mtime_ns = mpath.stat().st_mtime_ns
+            if self._manifest_cache[0] == mtime_ns:
+                return self._manifest_cache[1]
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+            mods = data.get("modules") if isinstance(data, dict) else {}
+            if isinstance(mods, dict):
+                self._manifest_cache = (mtime_ns, mods)
+                return mods
+        except Exception:
+            pass
+        return {}
 
     def register(self, plugin: ForensicPlugin) -> None:
         """Registra una instancia de plugin por su module_id."""
         if not plugin.module_id:
             raise ValueError("El plugin debe definir un module_id no vacío.")
         self._plugins[plugin.module_id] = plugin
+        self.invalidate_cache()
 
     def get(self, module_id: str) -> ForensicPlugin | None:
         """Obtiene un plugin registrado."""
         return self._plugins.get(module_id)
 
-    def set_tool_path(self, module_id: str, executable_path: str, is_enabled: bool = True) -> dict[str, Any]:
+    def set_tool_path(
+        self,
+        module_id: str,
+        executable_path: str,
+        is_enabled: bool = True,
+        detected_version: str | None = None,
+    ) -> dict[str, Any]:
         """Guarda la ruta personalizada de una herramienta CLI y actualiza su estado."""
         plugin = self.get(module_id)
         if not plugin:
             raise ValueError(f"Módulo no registrado: {module_id}")
 
         status = plugin.check_availability(custom_path=executable_path)
+        ver = detected_version if detected_version is not None else status.version
         now = utc_now_iso()
 
         with get_global_db(self.global_db_path) as conn:
+            existing_ver = ""
+            if not ver:
+                row = conn.execute("SELECT detected_version FROM tool_configs WHERE tool_id = ?", (module_id,)).fetchone()
+                existing_ver = str(row["detected_version"] or "") if row else ""
+            final_ver = ver or existing_ver
             conn.execute(
                 """
                 INSERT INTO tool_configs (
@@ -55,28 +97,50 @@ class PluginRegistry:
                     executable_path,
                     1 if is_enabled else 0,
                     now,
-                    status.version,
+                    final_ver,
                     1 if status.is_available else 0,
                 ),
             )
+        status.version = final_ver
+        self.invalidate_cache()
         return asdict(status)
 
     def list_statuses(self) -> list[dict[str, Any]]:
-        """Devuelve el estado de disponibilidad de todos los plugins registrados."""
+        """Devuelve el estado de disponibilidad de todos los plugins sin lanzar subprocesos (<10 ms)."""
+        mpath = settings.tools_dir / "modules_manifest.json"
+        m_mtime = mpath.stat().st_mtime_ns if mpath.is_file() else -1
+        db_mtime = self.global_db_path.stat().st_mtime_ns if self.global_db_path.is_file() else -1
+        cache_sig = (len(self._plugins), m_mtime, db_mtime)
+        now = time.monotonic()
+        with self._lock:
+            if self._status_cache and now < self._status_cache[0] and self._status_cache[1] == cache_sig:
+                return [dict(item) for item in self._status_cache[2]]
+
         saved_configs: dict[str, dict[str, Any]] = {}
         with get_global_db(self.global_db_path) as conn:
             rows = conn.execute("SELECT * FROM tool_configs").fetchall()
             for row in rows:
                 saved_configs[row["tool_id"]] = dict(row)
 
+        manifest_mods = self._read_manifest_cached()
         results: list[dict[str, Any]] = []
         for module_id, plugin in self._plugins.items():
             cfg = saved_configs.get(module_id, {})
             custom_path = cfg.get("executable_path") or None
+            if not custom_path:
+                m_path = (manifest_mods.get(module_id) or {}).get("binary_path")
+                if m_path and Path(str(m_path)).is_file():
+                    custom_path = str(m_path)
             status = plugin.check_availability(custom_path=custom_path)
             data = asdict(status)
+            if status.is_available and not data.get("version"):
+                m_ver = str((manifest_mods.get(module_id) or {}).get("installed_version") or "")
+                data["version"] = m_ver or str(cfg.get("detected_version") or "")
             data["is_enabled"] = bool(cfg.get("is_enabled", 1))
             results.append(data)
+
+        with self._lock:
+            self._status_cache = (now + 30.0, cache_sig, [dict(item) for item in results])
         return results
 
 
@@ -107,7 +171,6 @@ def register_builtin_plugins(registry: PluginRegistry) -> None:
         SrumECmdPlugin,
         WxTCmdPlugin,
     )
-    from backend.modules.kape import KapePlugin
     from backend.modules.memory_mobile import AleappPlugin, IleappPlugin, Volatility3Plugin
     from backend.modules.threat_detection import ChainsawPlugin, HayabusaPlugin, YaraPlugin
     from backend.modules.timeline_plaso import PlasoPlugin
@@ -117,7 +180,6 @@ def register_builtin_plugins(registry: PluginRegistry) -> None:
 
     for cls in [
         EvidenceTSKPlugin,
-        KapePlugin,
         MFTECmdPlugin,
         RBCmdPlugin,
         LECmdPlugin,
@@ -160,11 +222,15 @@ def reload_custom_plugins(registry: PluginRegistry, custom_dir: Path | None = No
     """Carga o recarga en caliente los plugins personalizados desde plugins/custom/."""
     from backend.modules.custom_loader import load_custom_plugins_from_dir
 
-    target_dir = custom_dir or CUSTOM_PLUGINS_DIR
+    dirs = [custom_dir] if custom_dir else [CUSTOM_PLUGINS_DIR]
+    if not custom_dir and settings.custom_plugins_dir not in dirs:
+        dirs.append(settings.custom_plugins_dir)
+
     loaded_ids: list[str] = []
-    for plugin in load_custom_plugins_from_dir(target_dir):
-        registry.register(plugin)
-        loaded_ids.append(plugin.module_id)
+    for target_dir in dirs:
+        for plugin in load_custom_plugins_from_dir(target_dir):
+            registry.register(plugin)
+            loaded_ids.append(plugin.module_id)
     return loaded_ids
 
 

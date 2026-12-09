@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, Response
 from backend.api.filesystem import _resolve_evidence_root, _safe_rel_path
 from backend.core.case_manager import CaseManager
 from backend.core.database import get_case_db
+from backend.modules.common import hidden_subprocess_kwargs
 from backend.modules.registry import get_saved_tool_path, plugin_registry
 
 router = APIRouter(prefix="/api/cases/{case_id}/media", tags=["media"])
@@ -212,6 +213,7 @@ def get_media_metadata(
                 capture_output=True,
                 text=True,
                 timeout=15,
+                **hidden_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 arr = json.loads(proc.stdout)

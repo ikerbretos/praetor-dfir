@@ -35,6 +35,10 @@ class YAMLPluginSchema(BaseModel):
     description: str = ""
     executable_name: str = Field(..., min_length=1)
     download_url: str = ""
+    github_repo: str = ""
+    asset_pattern: str = ""
+    direct_url: str = ""
+    install_method: str = ""
     version_args: list[str] = ["--version"]
     command_args: list[str] = Field(default_factory=list)
     output_format: str = Field("csv", pattern="^(csv|json)$")
@@ -57,7 +61,11 @@ class GenericYAMLPlugin(ForensicPlugin):
         self.category = spec.category
         self.description = spec.description
         self.executable_name = spec.executable_name
-        self.download_url = spec.download_url
+        self.download_url = ""
+        self.github_repo = spec.github_repo
+        self.asset_pattern = spec.asset_pattern
+        self.direct_url = spec.direct_url
+        self.install_method = spec.install_method or ("github" if spec.github_repo else ("direct_url" if spec.direct_url else "manual"))
         self.version_args = spec.version_args
         self.report_category = spec.report_category
         self.report_priority = spec.report_priority

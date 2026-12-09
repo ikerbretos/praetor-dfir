@@ -49,7 +49,7 @@ const MODULE_GROUPS = [
     title: "6. Metadatos, Correo y Documentos",
     modules: [
       { id: "exiftool", label: "ExifTool (Office / PDF / Imágenes)" },
-      { id: "email_parser", label: "Análisis de Correo (.eml / .mbox)" },
+      { id: "email_parser", label: "Análisis de Correo (.pst / .ost / .msg / .eml / .mbox)" },
     ],
   },
   {

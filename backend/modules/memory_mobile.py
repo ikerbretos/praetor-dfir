@@ -17,12 +17,19 @@ from backend.modules.common import (
 class Volatility3Plugin(ForensicPlugin):
     report_category = "Memoria RAM"
     report_priority = 2
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "volatility3"
     name = "Volatility 3 (Memoria RAM)"
     category = "memory"
     description = "Análisis de volcados de memoria RAM (.mem, .vmem, .raw): pslist, netscan, cmdline, malfind."
     executable_name = "vol.exe"
-    download_url = "https://github.com/volatilityfoundation/volatility3/releases"
+    download_url = ""
+    github_repo = "volatilityfoundation/volatility3"
+    install_method = "github"
+    pip_package = "volatility3"
+    asset_pattern = r"volatility3-.*\.(zip|tar\.gz)$"
+    asset_patterns = {"any": r"volatility3-.*\.(zip|tar\.gz)$"}
     version_args = ["-h"]
 
     DEFAULT_WIN_PLUGINS = ["windows.pslist", "windows.netscan", "windows.cmdline", "windows.malfind"]
@@ -32,7 +39,13 @@ class Volatility3Plugin(ForensicPlugin):
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
         try:
             import volatility3  # type: ignore  # noqa: F401
-            return PluginStatus(module_id=self.module_id, name=self.name, category=self.category, description=self.description, executable_name="volatility3 (python)", download_url=self.download_url, is_available=True, resolved_path="volatility3", version="volatility3 instalado (Python)")
+            ver = getattr(volatility3, "__version__", "") or "volatility3 (Python)"
+            return self._build_status(
+                is_available=True,
+                resolved_path="volatility3",
+                version=ver,
+                executable_name="volatility3 (python)",
+            )
         except ImportError:
             return super().check_availability(custom_path)
 
@@ -147,17 +160,39 @@ class BaseLeappPlugin(ForensicPlugin):
 
 
 class AleappPlugin(BaseLeappPlugin):
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "aleapp"
     name = "ALEAPP (Android Forensics)"
     description = "Ingesta y análisis de extracciones forenses de Android."
     executable_name = "aleapp.exe"
-    download_url = "https://github.com/abrignoni/ALEAPP/releases"
+    download_url = ""
+    github_repo = "abrignoni/ALEAPP"
+    install_method = "github"
+    asset_pattern = r"ALEAPP.*windows.*\.zip$"
+    asset_patterns = {
+        "windows": r"ALEAPP.*windows.*\.zip$",
+        "linux": r"ALEAPP.*linux.*\.(AppImage|tar\.gz|zip|deb)$",
+        "macos": r"ALEAPP.*(mac|darwin).*\.(dmg|zip)$",
+        "any": r"ALEAPP.*windows.*\.zip$",
+    }
 
 
 class IleappPlugin(BaseLeappPlugin):
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "ileapp"
     name = "iLEAPP (iOS Forensics)"
     description = "Ingesta y análisis de extracciones forenses de iOS."
     executable_name = "ileapp.exe"
-    download_url = "https://github.com/abrignoni/iLEAPP/releases"
+    download_url = ""
+    github_repo = "abrignoni/iLEAPP"
+    install_method = "github"
+    asset_pattern = r"iLEAPP.*windows.*\.zip$"
+    asset_patterns = {
+        "windows": r"iLEAPP.*windows.*\.zip$",
+        "linux": r"iLEAPP.*linux.*\.(AppImage|tar\.gz|zip|deb)$",
+        "macos": r"iLEAPP.*(mac|darwin).*\.(dmg|zip)$",
+        "any": r"iLEAPP.*windows.*\.zip$",
+    }
 

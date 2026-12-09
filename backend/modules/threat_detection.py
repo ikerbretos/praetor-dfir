@@ -33,14 +33,25 @@ def _norm_sev(val: str) -> str:
 class HayabusaPlugin(ForensicPlugin):
     report_category = "Alertas Sigma y YARA"
     report_priority = 1
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["windows"]
     module_id = "hayabusa"
     name = "Hayabusa (Reglas Sigma)"
     category = "threat_detection"
     description = "Detección rápida de amenazas en Event Logs (.evtx) mediante reglas Sigma."
     executable_name = "hayabusa.exe"
-    download_url = "https://github.com/Yamato-Security/hayabusa/releases"
+    download_url = ""
+    github_repo = "Yamato-Security/hayabusa"
+    install_method = "github"
+    asset_pattern = r"hayabusa-.*-win-x64(?!-live-response).*\.zip$"
+    asset_patterns = {
+        "windows_x64": r"hayabusa-.*-win-x64(?!-live-response).*\.zip$",
+        "windows_x86": r"hayabusa-.*-win-x86.*\.zip$",
+        "linux_x64": r"hayabusa-.*-linux-x64.*\.tar\.gz$",
+        "linux_arm64": r"hayabusa-.*-linux-aarch64.*\.tar\.gz$",
+        "macos": r"hayabusa-.*-macos.*\.tar\.gz$",
+        "any": r"hayabusa-.*-win-x64.*\.zip$",
+    }
     version_args = ["--version"]
 
     def run(
@@ -124,14 +135,23 @@ class HayabusaPlugin(ForensicPlugin):
 class ChainsawPlugin(ForensicPlugin):
     report_category = "Alertas Sigma y YARA"
     report_priority = 1
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["windows"]
     module_id = "chainsaw"
     name = "Chainsaw (Sigma / Hunt)"
     category = "threat_detection"
     description = "Búsqueda rápida de amenazas en EVTX con reglas Sigma."
     executable_name = "chainsaw.exe"
-    download_url = "https://github.com/WithSecureLabs/chainsaw/releases"
+    download_url = ""
+    github_repo = "WithSecureOpenSource/chainsaw"
+    install_method = "github"
+    asset_pattern = r"chainsaw.*(all_platforms|x86_64-pc-windows).*\.zip$"
+    asset_patterns = {
+        "windows_x64": r"chainsaw.*(all_platforms|x86_64-pc-windows).*\.zip$",
+        "linux_x64": r"chainsaw.*(all_platforms|x86_64-unknown-linux).*\.(tar\.gz|zip)$",
+        "macos": r"chainsaw.*(all_platforms|apple-darwin).*\.(tar\.gz|zip)$",
+        "any": r"chainsaw.*\.(zip|tar\.gz)$",
+    }
     version_args = ["--version"]
 
     def run(
@@ -219,29 +239,36 @@ class ChainsawPlugin(ForensicPlugin):
 class YaraPlugin(ForensicPlugin):
     report_category = "Alertas Sigma y YARA"
     report_priority = 1
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["any"]
     module_id = "yara"
     name = "YARA Scanner"
     category = "threat_detection"
     description = "Escaneo de archivos sospechosos o extraídos contra reglas YARA locales."
     executable_name = "yara64.exe"
-    download_url = "https://github.com/VirusTotal/yara/releases"
+    download_url = ""
+    github_repo = "VirusTotal/yara"
+    install_method = "github"
+    pip_package = "yara-python"
+    asset_pattern = r"yara-.*-win64\.zip$"
+    asset_patterns = {
+        "windows_x64": r"yara-.*-win64\.zip$",
+        "windows_x86": r"yara-.*-win32\.zip$",
+        "linux": r"yara-.*\.tar\.gz$",
+        "macos": r"yara-.*\.tar\.gz$",
+        "any": r"yara-.*-win64\.zip$",
+    }
     version_args = ["--version"]
 
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
         try:
             import yara  # type: ignore  # noqa: F401
-            return PluginStatus(
-                module_id=self.module_id,
-                name=self.name,
-                category=self.category,
-                description=self.description,
-                executable_name="yara-python",
-                download_url=self.download_url,
+            ver = getattr(yara, "__version__", "") or "yara-python instalado"
+            return self._build_status(
                 is_available=True,
                 resolved_path="yara-python",
-                version="yara-python instalado",
+                version=f"v{ver}" if ver and ver[0].isdigit() else ver,
+                executable_name="yara-python",
             )
         except ImportError:
             return super().check_availability(custom_path)
@@ -254,8 +281,9 @@ class YaraPlugin(ForensicPlugin):
         actor: str = "system",
         **kwargs: Any,
     ) -> PluginRunResult:
+        from backend.core.config import settings
         evidence_id = kwargs.get("evidence_id")
-        default_yar = Path(__file__).resolve().parent.parent.parent / "tools" / "yara_rules" / "default_dfir.yar"
+        default_yar = settings.tools_dir / "yara_rules" / "default_dfir.yar"
         rules_path = kwargs.get("rules_path") or (str(default_yar) if default_yar.is_file() else None)
         if not rules_path or not Path(rules_path).exists():
             return PluginRunResult(module_id=self.module_id, success=False, error_message="Reglas YARA no encontradas.")

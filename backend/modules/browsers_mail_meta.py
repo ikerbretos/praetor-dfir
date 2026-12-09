@@ -22,18 +22,35 @@ from backend.modules.common import (
 class HindsightPlugin(ForensicPlugin):
     report_category = "Navegación Web"
     report_priority = 2
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "hindsight"
     name = "Hindsight (Navegadores Chromium)"
     category = "browsers"
     description = "Análisis de historial, descargas y cookies en Chrome, Edge, Brave y Opera."
     executable_name = "hindsight.exe"
-    download_url = "https://github.com/obsidianforensics/hindsight/releases"
+    download_url = ""
+    github_repo = "RyanDFIR/hindsight"
+    install_method = "github"
+    pip_package = "pyhindsight"
+    asset_pattern = r"^hindsight\.exe$"
+    asset_patterns = {
+        "windows": r"^hindsight\.exe$",
+        "linux_x64": r"hindsight.*linux.*(\.zip|$)",
+        "any": r"^hindsight\.exe$",
+    }
     version_args = ["--version"]
 
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
         try:
             import pyhindsight  # type: ignore  # noqa: F401
-            return PluginStatus(module_id=self.module_id, name=self.name, category=self.category, description=self.description, executable_name="pyhindsight", download_url=self.download_url, is_available=True, resolved_path="pyhindsight", version="pyhindsight (Python)")
+            ver = getattr(pyhindsight, "__version__", "") or "pyhindsight (Python)"
+            return self._build_status(
+                is_available=True,
+                resolved_path="pyhindsight",
+                version=ver,
+                executable_name="pyhindsight",
+            )
         except ImportError:
             return super().check_availability(custom_path)
 
@@ -129,24 +146,22 @@ class HindsightPlugin(ForensicPlugin):
 class FirefoxPlugin(ForensicPlugin):
     report_category = "Navegación Web"
     report_priority = 2
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "firefox_native"
     name = "Firefox Parser (SQLite Nativo)"
     category = "browsers"
     description = "Parser nativo de places.sqlite (historial y descargas de Mozilla Firefox)."
     executable_name = "python"
-    download_url = "https://www.mozilla.org/"
+    download_url = ""
+    install_method = "builtin"
 
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
-        return PluginStatus(
-            module_id=self.module_id,
-            name=self.name,
-            category=self.category,
-            description=self.description,
-            executable_name="sqlite3 (nativo)",
-            download_url=self.download_url,
+        return self._build_status(
             is_available=True,
             resolved_path="nativo",
             version="Python sqlite3",
+            executable_name="sqlite3 (nativo)",
         )
 
     def run(
@@ -283,19 +298,24 @@ class FirefoxPlugin(ForensicPlugin):
 class EmailParserPlugin(ForensicPlugin):
     report_category = "Correo y Comunicaciones"
     report_priority = 2
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "email_parser"
-    name = "Análisis de Correo (.eml/.mbox/.pst)"
+    name = "Análisis de Correo (.eml/.mbox/.pst/.ost)"
     category = "email"
-    description = "Parser nativo de .eml/.mbox e integración con readpst para Outlook (.pst/.ost)."
+    description = "Parser nativo de .pst/.ost (pypff), .msg (extract-msg), .eml/.mbox/.emlx/.olm."
     executable_name = "readpst"
-    download_url = "https://www.five-ten-sg.com/libpst/"
+    download_url = ""
+    install_method = "builtin"
 
-    def check_availability(self, custom_path: str | None = None) -> PluginStatus:
-        base = super().check_availability(custom_path)
+    def check_availability(self, custom_path: str | None = None, detect_version: bool = False) -> PluginStatus:
+        base = super().check_availability(custom_path, detect_version=detect_version)
         if not base.is_available:
+            import importlib.util
+            has_pypff = importlib.util.find_spec("pypff") is not None
             base.is_available = True
-            base.resolved_path = "nativo (.eml/.mbox)"
-            base.version = "Nativo Python (.eml/.mbox); readpst opcional para .pst"
+            base.resolved_path = "nativo (pypff + Python)" if has_pypff else "nativo (.eml/.mbox)"
+            base.version = "Nativo Python (.eml/.mbox/.pst/.ost vía pypff)" if has_pypff else "Nativo Python (.eml/.mbox); readpst opcional para .pst"
         return base
 
     def run(
@@ -307,6 +327,7 @@ class EmailParserPlugin(ForensicPlugin):
         **kwargs: Any,
     ) -> PluginRunResult:
         evidence_id = kwargs.get("evidence_id")
+        progress_cb = kwargs.get("progress_cb")
         run_id = start_module_run(case_db_path, self.module_id, evidence_id, f"email {evidence_path}")
         try:
             from backend.modules.email_forensics import scan_emails_with_stats, scan_and_parse_emails
@@ -322,17 +343,20 @@ class EmailParserPlugin(ForensicPlugin):
                 )
 
             attach_dir = case_db_path.parent / "artifacts" / "email_attachments"
-            rows, estats = scan_emails_with_stats(evidence_path, attach_dir)
+            rows, estats = scan_emails_with_stats(evidence_path, attach_dir, progress_cb=progress_cb)
 
-            targets = [evidence_path] if evidence_path.is_file() else list(evidence_path.rglob("*.pst")) + list(evidence_path.rglob("*.ost"))
-            for f in targets:
-                if f.is_file() and f.suffix.lower() in (".pst", ".ost"):
-                    exe = self.resolve_executable(kwargs.get("custom_path"))
-                    if exe:
-                        pst_out = output_dir / f"pst_{f.stem}"
-                        pst_out.mkdir(parents=True, exist_ok=True)
-                        run_cli_command([str(exe), "-e", "-o", str(pst_out), str(f)])
-                        rows.extend(scan_and_parse_emails(pst_out, attach_dir))
+            # Fallback readpst explícito si pypff no extrajo correos de PST/OST y hay ruta custom configurada
+            has_pst_rows = any(r.get("raw", {}).get("detected_format") == "pst_ost" for r in rows)
+            if estats["pst"] > 0 and not has_pst_rows:
+                targets = [evidence_path] if evidence_path.is_file() else list(evidence_path.rglob("*.pst")) + list(evidence_path.rglob("*.ost"))
+                for f in targets:
+                    if f.is_file() and f.suffix.lower() in (".pst", ".ost"):
+                        exe = self.resolve_executable(kwargs.get("custom_path"))
+                        if exe:
+                            pst_out = output_dir / f"pst_{f.stem}"
+                            pst_out.mkdir(parents=True, exist_ok=True)
+                            run_cli_command([str(exe), "-e", "-o", str(pst_out), str(f)])
+                            rows.extend(scan_and_parse_emails(pst_out, attach_dir))
 
             count = insert_artifacts_batch(case_db_path, rows, evidence_id=evidence_id)
             cand_total = estats["mbox"] + estats["emlx"] + estats["eml"] + estats["msg"] + estats["pst"]
@@ -393,12 +417,25 @@ class EmailParserPlugin(ForensicPlugin):
 class ExifToolPlugin(ForensicPlugin):
     report_category = "Metadatos y Documentos"
     report_priority = 2
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "exiftool"
     name = "ExifTool (Metadatos)"
     category = "metadata"
     description = "Extracción masiva de metadatos de documentos Office, PDF e imágenes."
     executable_name = "exiftool.exe"
-    download_url = "https://exiftool.org/"
+    download_url = ""
+    github_repo = "exiftool/exiftool"
+    install_method = "direct_url"
+    direct_url = "https://exiftool.org/exiftool-{version}_64.zip"
+    asset_pattern = r"exiftool-.*_64\.zip$"
+    asset_patterns = {
+        "windows_x64": r"exiftool-.*_64\.zip$",
+        "windows_x86": r"exiftool-.*_32\.zip$",
+        "linux": r"Image-ExifTool-.*\.tar\.gz$",
+        "macos": r"ExifTool-.*\.dmg$",
+        "any": r"exiftool-.*_64\.zip$",
+    }
     version_args = ["-ver"]
 
     def run(

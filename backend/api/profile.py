@@ -85,7 +85,14 @@ def pick_local_path(payload: PickPathRequest) -> dict[str, str]:
         f"p = filedialog.{fn}; r.destroy(); print(p or '')"
     )
     try:
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        from backend.modules.common import hidden_subprocess_kwargs
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            **hidden_subprocess_kwargs(),
+        )
         return {"path": (proc.stdout or "").strip()}
     except Exception as exc:
         return {"path": "", "error": str(exc)}

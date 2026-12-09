@@ -3,6 +3,7 @@
 import csv
 import json
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -10,6 +11,14 @@ from typing import Any, Callable
 from backend.core.artifact_registry import artifact_registry, extract_tag_from_summary
 from backend.core.audit import log_audit_event, utc_now_iso
 from backend.core.database import ensure_case_schema_migrations, get_case_db
+
+
+def hidden_subprocess_kwargs() -> dict[str, Any]:
+    """Devuelve kwargs para ocultar ventanas CMD en Windows y desactivar stdin."""
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return kwargs
 
 
 def run_cli_command(cmd: list[str], cwd: Path | None = None, timeout: int = 1800) -> tuple[int, str, str, str]:
@@ -22,6 +31,7 @@ def run_cli_command(cmd: list[str], cwd: Path | None = None, timeout: int = 1800
         text=True,
         errors="replace",
         timeout=timeout,
+        **hidden_subprocess_kwargs(),
     )
     return proc.returncode, proc.stdout or "", proc.stderr or "", cmd_str
 

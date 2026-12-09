@@ -12,7 +12,7 @@ from backend.modules.common import (
     start_module_run,
 )
 
-EZ_DOWNLOAD_URL = "https://ericzimmerman.github.io/#!index.md"
+EZ_BASE_URL = "https://download.ericzimmermanstools.com/net9"
 
 
 def find_target_file(evidence_path: Path, filenames: tuple[str, ...]) -> Path | None:
@@ -32,14 +32,16 @@ class BaseEZToolPlugin(ForensicPlugin):
     """Clase base para herramientas CLI de Eric Zimmerman con salida CSV."""
 
     category = "ez_tools"
-    download_url = EZ_DOWNLOAD_URL
+    download_url = ""
+    install_method = "direct_url"
+    asset_pattern = r"\.zip$"
     version_args = ["--help"]
     artifact_type: str = "ez_artifact"
     input_flag: str = "-f"
     supported_host_os = ["windows", "linux"]
     supported_target_os = ["windows"]
-    install_hint_windows = "Pulsa 'Instalar Suite Forense (1 Clic)' en Configuración."
-    install_hint_linux = "Instala .NET 6/9 (apt install dotnet-runtime-8.0) y coloca las DLL de EZ Tools en tools/ez_tools/."
+    install_hint_windows = "Instala automáticamente desde Módulos Forenses."
+    install_hint_linux = "Instala .NET 6/9 (apt install dotnet-runtime-8.0) y usa Instalar desde Módulos Forenses."
     required_filenames: tuple[str, ...] = ()
 
     def resolve_target_input(self, evidence_path: Path) -> Path | None:
@@ -153,6 +155,8 @@ class MFTECmdPlugin(BaseEZToolPlugin):
     name = "MFTECmd ($MFT/$UsnJrnl)"
     description = "Parser de $MFT, $UsnJrnl y $LogFile de NTFS."
     executable_name = "MFTECmd.exe"
+    github_repo = "EricZimmerman/MFTECmd"
+    direct_url = f"{EZ_BASE_URL}/MFTECmd.zip"
     artifact_type = "filesystem_mft"
     report_category = "Sistema de Archivos"
     report_priority = 3
@@ -166,6 +170,8 @@ class RBCmdPlugin(BaseEZToolPlugin):
     name = "RBCmd (Papelera de Reciclaje)"
     description = "Parser de archivos $I/$R de la Papelera de Windows."
     executable_name = "RBCmd.exe"
+    github_repo = "EricZimmerman/RBCmd"
+    direct_url = f"{EZ_BASE_URL}/RBCmd.zip"
     artifact_type = "recycle_bin"
     report_category = "Archivos Eliminados"
     report_priority = 2
@@ -176,6 +182,8 @@ class LECmdPlugin(BaseEZToolPlugin):
     name = "LECmd (Accesos Directos .lnk)"
     description = "Parser de archivos LNK para rastrear apertura y copia de archivos."
     executable_name = "LECmd.exe"
+    github_repo = "EricZimmerman/LECmd"
+    direct_url = f"{EZ_BASE_URL}/LECmd.zip"
     artifact_type = "lnk_file"
     report_category = "Documentos y Accesos de Usuario"
     report_priority = 2
@@ -186,6 +194,8 @@ class JLECmdPlugin(BaseEZToolPlugin):
     name = "JLECmd (Jump Lists)"
     description = "Parser de Jump Lists de Windows."
     executable_name = "JLECmd.exe"
+    github_repo = "EricZimmerman/JLECmd"
+    direct_url = f"{EZ_BASE_URL}/JLECmd.zip"
     artifact_type = "jump_list"
     report_category = "Documentos y Accesos de Usuario"
     report_priority = 2
@@ -196,6 +206,8 @@ class SBECmdPlugin(BaseEZToolPlugin):
     name = "SBECmd (Shellbags)"
     description = "Parser de Shellbags del Registro de Windows."
     executable_name = "SBECmd.exe"
+    github_repo = "EricZimmerman/SBECmd"
+    direct_url = f"{EZ_BASE_URL}/SBECmd.zip"
     artifact_type = "shellbag"
     report_category = "Documentos y Accesos de Usuario"
     report_priority = 2
@@ -207,6 +219,8 @@ class RECmdPlugin(BaseEZToolPlugin):
     name = "RECmd (Registro de Windows)"
     description = "Parser de colmenas del Registro (USBSTOR, MountPoints2, UserAssist, BAM/DAM)."
     executable_name = "RECmd.exe"
+    github_repo = "EricZimmerman/RECmd"
+    direct_url = f"{EZ_BASE_URL}/RECmd.zip"
     artifact_type = "registry"
     report_category = "Dispositivos USB y Registro"
     report_priority = 2
@@ -226,6 +240,8 @@ class WxTCmdPlugin(BaseEZToolPlugin):
     name = "WxTCmd (Windows Timeline)"
     description = "Parser de ActivitiesCache.db (Windows Timeline)."
     executable_name = "WxTCmd.exe"
+    github_repo = "EricZimmerman/WxTCmd"
+    direct_url = f"{EZ_BASE_URL}/WxTCmd.zip"
     artifact_type = "windows_timeline"
     report_category = "Actividad de Usuario"
     report_priority = 2
@@ -238,6 +254,8 @@ class PECmdPlugin(BaseEZToolPlugin):
     name = "PECmd (Prefetch)"
     description = "Parser de archivos Prefetch (.pf) de ejecución de programas."
     executable_name = "PECmd.exe"
+    github_repo = "EricZimmerman/PECmd"
+    direct_url = f"{EZ_BASE_URL}/PECmd.zip"
     artifact_type = "prefetch"
     report_category = "Ejecución de Programas"
     report_priority = 2
@@ -248,6 +266,8 @@ class AmcacheParserPlugin(BaseEZToolPlugin):
     name = "AmcacheParser"
     description = "Parser de Amcache.hve para evidencia de ejecución y SHA1."
     executable_name = "AmcacheParser.exe"
+    github_repo = "EricZimmerman/AmcacheParser"
+    direct_url = f"{EZ_BASE_URL}/AmcacheParser.zip"
     artifact_type = "amcache"
     report_category = "Ejecución de Programas"
     report_priority = 2
@@ -260,6 +280,8 @@ class AppCompatCacheParserPlugin(BaseEZToolPlugin):
     name = "AppCompatCacheParser (ShimCache)"
     description = "Parser de ShimCache del Registro SYSTEM."
     executable_name = "AppCompatCacheParser.exe"
+    github_repo = "EricZimmerman/AppCompatCacheParser"
+    direct_url = f"{EZ_BASE_URL}/AppCompatCacheParser.zip"
     artifact_type = "shimcache"
     report_category = "Ejecución de Programas"
     report_priority = 2
@@ -272,6 +294,8 @@ class SrumECmdPlugin(BaseEZToolPlugin):
     name = "SrumECmd (SRUM)"
     description = "Parser de SRUDB.dat para uso de aplicaciones y volumen de red (exfiltración)."
     executable_name = "SrumECmd.exe"
+    github_repo = "EricZimmerman/SrumECmd"
+    direct_url = f"{EZ_BASE_URL}/SrumECmd.zip"
     artifact_type = "srum_network"
     report_category = "Red y Exfiltración (SRUM)"
     report_priority = 2
@@ -284,6 +308,8 @@ class EvtxECmdPlugin(BaseEZToolPlugin):
     name = "EvtxECmd (Event Logs)"
     description = "Parser estructurado de logs de eventos .evtx."
     executable_name = "EvtxECmd.exe"
+    github_repo = "EricZimmerman/evtx"
+    direct_url = f"{EZ_BASE_URL}/EvtxECmd.zip"
     artifact_type = "event_log"
     report_category = "Logs de Eventos"
     report_priority = 2

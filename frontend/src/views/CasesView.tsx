@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Activity, Edit3, Folder, FolderOpen, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
-import { api, CaseItem, EvidenceItem } from "../api/client";
+import { api, CaseItem, EvidenceItem, inferEvidenceType } from "../api/client";
 import { AnalyzeModal } from "../components/AnalyzeModal";
 
 interface CasesViewProps {
@@ -73,7 +73,7 @@ export const CasesView: React.FC<CasesViewProps> = ({ activeCase, onSelectCase }
     if (!clean) return;
     const parts = clean.split(/[\\/]/);
     const fname = parts[parts.length - 1] || "Evidencia";
-    const evType = isDir ? "folder" : (fname.toLowerCase().endsWith(".e01") ? "E01" : "raw");
+    const evType = inferEvidenceType(clean, isDir);
     await api.registerEvidence(targetCase.case_id, {
       name: fname,
       source_path: clean,

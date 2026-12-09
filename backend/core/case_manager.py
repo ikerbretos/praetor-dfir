@@ -10,6 +10,35 @@ from backend.core.config import settings
 from backend.core.database import get_case_db, get_global_db, init_case_db, init_global_db
 
 
+def infer_evidence_type(path_obj: Path, provided_type: str = "") -> str:
+    """Infiere el tipo forense de evidencia a partir de la ruta cuando el valor es genérico o vacío."""
+    cleaned = (provided_type or "").strip()
+    if cleaned and cleaned.lower() not in {"raw", "auto", "file"}:
+        return cleaned
+
+    if path_obj.is_dir():
+        return "folder"
+
+    ext = path_obj.suffix.lower()
+    mapping = {
+        ".pst": "outlook_pst",
+        ".ost": "outlook_ost",
+        ".msg": "outlook_msg",
+        ".eml": "email_eml",
+        ".emlx": "email_emlx",
+        ".mbox": "email_mbox",
+        ".olm": "outlook_olm",
+        ".e01": "E01",
+        ".ex01": "E01",
+        ".aff4": "AFF4",
+        ".vmdk": "VMDK",
+        ".vhdx": "VHDX",
+        ".mem": "memory_dump",
+        ".dmp": "memory_dump",
+    }
+    return mapping.get(ext, cleaned or "raw")
+
+
 def compute_file_hashes(file_path: Path, chunk_size: int = 8 * 1024 * 1024) -> dict[str, Any]:
     """Calcula MD5, SHA-256, SHA-512 y tamaño de un archivo de evidencia."""
     md5 = hashlib.md5()
@@ -156,6 +185,7 @@ class CaseManager:
         evidence_id = str(uuid.uuid4())[:8]
         now = utc_now_iso()
         path_obj = Path(source_path)
+        resolved_type = infer_evidence_type(path_obj, evidence_type)
 
         hashes = {"size_bytes": 0, "md5": "", "sha256": "", "sha512": ""}
         integrity_status = "unverified"
@@ -178,7 +208,7 @@ class CaseManager:
                     evidence_id,
                     name,
                     source_path,
-                    evidence_type,
+                    resolved_type,
                     hashes["size_bytes"],
                     hashes["md5"],
                     hashes["sha256"],
@@ -199,6 +229,7 @@ class CaseManager:
                 "evidence_id": evidence_id,
                 "name": name,
                 "source_path": source_path,
+                "evidence_type": resolved_type,
                 "sha256": hashes["sha256"],
                 "integrity_status": integrity_status,
             },

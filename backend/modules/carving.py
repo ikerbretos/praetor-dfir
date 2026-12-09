@@ -15,12 +15,25 @@ from backend.modules.common import (
 class PhotoRecPlugin(ForensicPlugin):
     report_category = "Archivos Eliminados"
     report_priority = 2
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "photorec"
     name = "PhotoRec (Carving de Borrados)"
     category = "carving"
     description = "Recuperación (carving) de archivos eliminados en espacio no asignado."
     executable_name = "photorec_win.exe"
-    download_url = "https://www.cgsecurity.org/wiki/PhotoRec"
+    download_url = ""
+    github_repo = "cgsecurity/testdisk"
+    install_method = "github"
+    direct_url = "https://www.cgsecurity.org/testdisk-7.2.win64.zip"
+    asset_pattern = r"testdisk-.*win64\.zip$"
+    asset_patterns = {
+        "windows_x64": r"testdisk-.*win64\.zip$",
+        "windows_x86": r"testdisk-.*win\.zip$",
+        "linux_x64": r"testdisk-.*linux.*\.tar\.bz2$",
+        "macos": r"testdisk-.*mac.*\.tar\.bz2$",
+        "any": r"testdisk-.*win64\.zip$",
+    }
     version_args = ["/version"]
 
     def run(
@@ -79,12 +92,23 @@ class PhotoRecPlugin(ForensicPlugin):
 class BulkExtractorPlugin(ForensicPlugin):
     report_category = "Extracción Cruda (Bulk)"
     report_priority = 3
+    supported_host_os = ["windows", "linux", "macos"]
+    supported_target_os = ["any"]
     module_id = "bulk_extractor"
     name = "Bulk Extractor"
     category = "carving"
     description = "Extracción cruda de correos, URLs, IPs y metadatos."
     executable_name = "bulk_extractor.exe"
-    download_url = "https://github.com/simsong/bulk_extractor"
+    download_url = ""
+    github_repo = "simsong/bulk_extractor"
+    install_method = "github"
+    asset_pattern = r"bulk_extractor.*win.*\.(zip|exe)$"
+    asset_patterns = {
+        "windows": r"bulk_extractor.*win.*\.(zip|exe)$",
+        "linux": r"bulk_extractor.*\.(tar\.gz|zip)$",
+        "macos": r"bulk_extractor.*\.(dmg|tar\.gz|zip)$",
+        "any": r"bulk_extractor.*\.(zip|tar\.gz)$",
+    }
     version_args = ["-V"]
 
     def run(

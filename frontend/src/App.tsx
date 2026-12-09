@@ -60,7 +60,7 @@ export function App() {
               onOpenConnections={(q) => { setConnectionsQuery(q); setActiveView("connections"); }}
               onOpenTimeline={() => setActiveView("timeline")}
             />}
-            {activeView === "modules" && activeCase && <ModulesView activeCase={activeCase} />}
+            {activeView === "modules" && activeCase && <ModulesView activeCase={activeCase} onOpenExplorer={() => setActiveView("explorer")} onOpenEmails={() => setActiveView("emails")} />}
             {activeView === "explorer" && activeCase && <ExplorerView activeCase={activeCase} initialQuery={explorerQuery} initialCategory={explorerCategory} initialHighSev={explorerHighSev} onClearInitialQuery={() => { setExplorerQuery(""); setExplorerCategory(""); setExplorerHighSev(false); }} onOpenEmail={() => setActiveView("emails")} onOpenTimeline={(id) => { setTimelineAnchorId(id); setActiveView("timeline"); }} onOpenConnections={(q) => { setConnectionsQuery(q); setActiveView("connections"); }} />}
             {activeView === "emails" && activeCase && <EmailsView activeCase={activeCase} onNavigateModules={() => setActiveView("modules")} onOpenTimeline={(id) => { setTimelineAnchorId(id); setActiveView("timeline"); }} onOpenConnections={(q) => { setConnectionsQuery(q); setActiveView("connections"); }} />}
             {activeView === "timeline" && activeCase && <TimelineView activeCase={activeCase} initialAnchorId={timelineAnchorId} onClearInitialAnchor={() => setTimelineAnchorId(null)} onOpenEmail={() => setActiveView("emails")} />}

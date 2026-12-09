@@ -32,3 +32,5 @@ frontend/dist/
 Thumbs.db
 .vscode/
 .idea/
+
+dist/

@@ -36,7 +36,7 @@ def test_linux_evidence_skips_windows_and_runs_linux_artifacts(tmp_path: Path) -
         case_db_path=db_path,
         evidence_path=linux_dir,
         output_dir=tmp_path / "out",
-        module_ids=["linux_artifacts", "recmd", "hayabusa", "kape"],
+        module_ids=["linux_artifacts", "recmd", "hayabusa"],
         actor="Perito",
     )
     assert res["target_os"] == "linux"
@@ -45,7 +45,6 @@ def test_linux_evidence_skips_windows_and_runs_linux_artifacts(tmp_path: Path) -
     assert by_id["linux_artifacts"]["records_ingested"] >= 4
     assert by_id["recmd"]["skipped"] is True
     assert by_id["hayabusa"]["skipped"] is True
-    assert by_id["kape"]["skipped"] is True
 
     with get_case_db(db_path) as conn:
         meta = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM case_metadata").fetchall()}
@@ -90,8 +89,9 @@ def test_tools_status_endpoint() -> None:
     resp = client.get("/api/modules/tools/status")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["host_os"] in ("windows", "linux")
+    assert data["host_os"] in ("windows", "linux", "macos")
     assert any(t["module_id"] == "linux_artifacts" for t in data["tools"])
+    assert all(t["module_id"] != "kape" for t in data["tools"])
 
 
 def test_tsk_evidence_fails_explicitly_when_pytsk3_or_pyewf_missing(tmp_path: Path) -> None:

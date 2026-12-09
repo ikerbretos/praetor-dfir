@@ -87,25 +87,19 @@ class LinuxArtifactsPlugin(ForensicPlugin):
         "historial de comandos, persistencia real, Papelera (.trashinfo), paquetes y documentos."
     )
     executable_name = "python"
-    download_url = "https://www.kernel.org/"
+    download_url = ""
+    install_method = "builtin"
     report_category = "Actividad y Logs Linux"
     report_priority = 2
-    supported_host_os = ["windows", "linux"]
+    supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["linux"]
 
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
-        return PluginStatus(
-            module_id=self.module_id,
-            name=self.name,
-            category=self.category,
-            description=self.description,
-            executable_name="python (nativo)",
-            download_url=self.download_url,
+        return self._build_status(
             is_available=True,
             resolved_path="nativo",
             version="Python nativo 100%",
-            supported_host_os=list(self.supported_host_os),
-            supported_target_os=list(self.supported_target_os),
+            executable_name="python (nativo)",
         )
 
     def run(
