@@ -2,7 +2,7 @@
 
 <p align="center"><img src="assets/praetor-logo-banner.png" alt="PRAETOR DFIR" width="420" /></p>
 
-# PRAETOR DFIR
+
 
 **Plataforma Open Source de Análisis Forense Digital y Respuesta a Incidentes (DFIR) Multi-SO**
 
