@@ -215,3 +215,21 @@ def list_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> dict[str, 
             return {"ok": True, "models": models}
     except Exception as exc:
         return {"ok": False, "models": [], "error": f"Ollama no accesible en {ollama_url}: {exc}"}
+
+
+class TSASettings(BaseModel):
+    tsa_url: str = "https://freetsa.org/tsr"
+
+
+@settings_router.get("/tsa")
+def get_tsa_settings() -> dict[str, str]:
+    from backend.core.tsa import get_configured_tsa_url
+
+    return {"tsa_url": get_configured_tsa_url()}
+
+
+@settings_router.put("/tsa")
+def update_tsa_settings(payload: TSASettings) -> dict[str, str]:
+    from backend.core.tsa import set_configured_tsa_url
+
+    return {"tsa_url": set_configured_tsa_url(payload.tsa_url)}

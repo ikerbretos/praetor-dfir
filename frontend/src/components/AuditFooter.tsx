@@ -1,18 +1,23 @@
 import React, { useEffect, useState } from "react";
-import { AlertCircle, Check, ChevronDown, ChevronUp, Loader2, Terminal } from "lucide-react";
-import { api, CaseItem } from "../api/client";
+import { AlertCircle, Check, ChevronDown, ChevronUp, Loader2, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
+import { api, AuditVerifyResponse, CaseItem } from "../api/client";
 
 type AnalysisState = "idle" | "running" | "completed" | "error";
 
 export const AuditFooter: React.FC<{ activeCase: CaseItem | null }> = ({ activeCase }) => {
   const [open, setOpen] = useState(false);
   const [logs, setLogs] = useState<Record<string, unknown>[]>([]);
+  const [chainState, setChainState] = useState<AuditVerifyResponse | null>(null);
   const [analysisState, setAnalysisState] = useState<AnalysisState>("idle");
   const [liveStatus, setLiveStatus] = useState("");
 
   useEffect(() => {
-    if (!activeCase) return;
+    if (!activeCase) {
+      setChainState(null);
+      return;
+    }
     api.getAuditLogs(activeCase.case_id).then(setLogs).catch(() => setLogs([]));
+    api.verifyAuditChain(activeCase.case_id).then(setChainState).catch(() => setChainState(null));
   }, [activeCase?.case_id, open, liveStatus, analysisState]);
 
   useEffect(() => {
@@ -90,6 +95,23 @@ export const AuditFooter: React.FC<{ activeCase: CaseItem | null }> = ({ activeC
             </span>
           )}
           {analysisState === "idle" && activeCase && <span className="text-[#6B7280]">({logs.length} eventos recientes)</span>}
+          {activeCase && chainState && (
+            <span
+              title={
+                chainState.valid
+                  ? `Cadena SHA-256 verificada (${chainState.verified_entries}/${chainState.total_entries} entradas) · Último hash: ${chainState.last_hash}`
+                  : `Integridad rota en entrada #${chainState.broken_at_id ?? "?"}`
+              }
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                chainState.valid
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-rose-50 text-rose-700 border-rose-200"
+              }`}
+            >
+              {chainState.valid ? <ShieldCheck className="w-3 h-3" /> : <ShieldAlert className="w-3 h-3" />}
+              {chainState.valid ? "Cadena íntegra ✓" : "Alerta de integridad"}
+            </span>
+          )}
         </span>
         {open ? <ChevronDown className="w-3.5 h-3.5 shrink-0" /> : <ChevronUp className="w-3.5 h-3.5 shrink-0" />}
       </button>

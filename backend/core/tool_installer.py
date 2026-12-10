@@ -138,6 +138,7 @@ def _emit_module_progress(
     event = {
         "type": "module_install_progress",
         "module_id": module_id,
+        "stage": status,
         "status": status,
         "progress": progress,
         "downloaded_bytes": downloaded_bytes,
@@ -147,6 +148,9 @@ def _emit_module_progress(
         "timestamp_utc": utc_now_iso(),
     }
     with _STATE_LOCK:
+        prev = MODULE_INSTALL_PROGRESS.get(module_id)
+        if prev and prev.get("status") == status and prev.get("progress") == progress and prev.get("message") == message:
+            return
         MODULE_INSTALL_PROGRESS[module_id] = dict(event)
     _emit_ws(event)
 
@@ -878,16 +882,42 @@ def _find_installed_executable(dest_dir: Path, plugin: Any) -> Path | None:
     return None
 
 
-def _resolve_exiftool_version(release_info: dict[str, Any]) -> str:
-    ver = str(release_info.get("version") or "").strip()
-    if ver:
-        return ver
+def _resolve_exiftool_download(host_os: str, host_arch: str) -> tuple[str, str]:
+    """Resuelve dinámicamente la URL de descarga directa y versión actual desde exiftool.org."""
+    is_x86 = host_os == "windows" and "86" in host_arch and "64" not in host_arch
+    suffix = "32.zip" if is_x86 else "64.zip"
+    ver = ""
+    try:
+        req = urllib.request.Request("https://exiftool.org/", headers={"User-Agent": "PRAETOR-DFIR/1.0"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            html = r.read().decode("utf-8", errors="replace")
+        # 1. URL completa publicada en la web (SourceForge o espejo directo)
+        full_match = re.search(rf"(https?://[^\s\"'<>]*exiftool-(\d+(?:\.\d+)+)_{re.escape(suffix)})", html, re.IGNORECASE)
+        if full_match:
+            url = full_match.group(1)
+            ver = full_match.group(2)
+            if "sourceforge.net/projects/" in url and not url.endswith("/download"):
+                url = f"{url}/download"
+            return url, ver
+        # 2. Enlace relativo en exiftool.org
+        rel_match = re.search(rf"exiftool-(\d+(?:\.\d+)+)_{re.escape(suffix)}", html, re.IGNORECASE)
+        if rel_match:
+            ver = rel_match.group(1)
+            return f"https://exiftool.org/exiftool-{ver}_{suffix}", ver
+    except Exception:
+        pass
+
     try:
         req = urllib.request.Request("https://exiftool.org/ver.txt", headers={"User-Agent": "PRAETOR-DFIR/1.0"})
         with urllib.request.urlopen(req, timeout=8) as r:
-            return r.read().decode("utf-8", errors="replace").strip()
+            txt = r.read().decode("utf-8", errors="replace").strip()
+            if re.match(r"^\d+(?:\.\d+)+$", txt):
+                ver = txt
     except Exception:
-        return ""
+        pass
+    if ver:
+        return f"https://sourceforge.net/projects/exiftool/files/exiftool-{ver}_{suffix}/download", ver
+    return "", ""
 
 
 def install_module(module_id: str) -> dict[str, Any]:
@@ -937,10 +967,20 @@ def install_module(module_id: str) -> dict[str, Any]:
                     if tok and "api.github.com" in download_url:
                         headers = _build_github_headers(tok)
 
+        if not download_url and module_id == "exiftool" and host_os == "windows":
+            resolved_url, ver_resolved = _resolve_exiftool_download(host_os, host_arch)
+            if resolved_url:
+                download_url = resolved_url
+                version_str = ver_resolved or version_str
+                asset_name = f"exiftool-{version_str or 'latest'}_64.zip"
+                source_label = f"direct:{download_url}"
+                if "sourceforge.net" in download_url:
+                    headers["User-Agent"] = "Wget/1.21.4"
+
         if not download_url and plugin.direct_url:
             raw_direct = plugin.direct_url
             if "{version}" in raw_direct:
-                ver_resolved = _resolve_exiftool_version(release_info)
+                _, ver_resolved = _resolve_exiftool_download(host_os, host_arch)
                 if not ver_resolved:
                     raise RuntimeError("No se pudo resolver la versión actual para descargar ExifTool.")
                 version_str = ver_resolved
@@ -979,9 +1019,16 @@ def install_module(module_id: str) -> dict[str, Any]:
         # Post-procesado específico de herramientas
         if module_id == "exiftool":
             k_exe = dest_dir / "exiftool(-k).exe"
+            if not k_exe.is_file():
+                k_exe = next((p for p in dest_dir.rglob("exiftool(-k).exe") if p.is_file()), k_exe)
             std_exe = dest_dir / "exiftool.exe"
-            if k_exe.is_file() and not std_exe.is_file():
-                shutil.copy2(k_exe, std_exe)
+            if k_exe.is_file():
+                if std_exe.exists():
+                    std_exe.unlink(missing_ok=True)
+                shutil.move(str(k_exe), str(std_exe))
+                # Asegurar exiftool_files junto a exiftool.exe si quedó dentro de subcarpeta
+                if k_exe.parent != dest_dir and (k_exe.parent / "exiftool_files").is_dir() and not (dest_dir / "exiftool_files").is_dir():
+                    shutil.copytree(k_exe.parent / "exiftool_files", dest_dir / "exiftool_files", dirs_exist_ok=True)
 
         _emit_module_progress(module_id, "extracting", 92, "Verificando binario instalado...")
         exe_path = _find_installed_executable(dest_dir, plugin)

@@ -77,7 +77,11 @@ def _isolated_python_env() -> dict[str, str]:
 def verify_embeddable_bundle(python_dir: Path) -> None:
     """Verifica en modo aislado (-I + PYTHONNOUSERSITE=1) que todas las dependencias viven en el bundle."""
     py_exe = python_dir / "python.exe"
-    check_code = "import fastapi, uvicorn, pydantic_settings, pystray, dissect.target, pypff, extract_msg; print('OK')"
+    check_code = (
+        "import fastapi, uvicorn, pydantic_settings, pystray, pypff, extract_msg, "
+        "dissect.target, dissect.evidence, dissect.volume, dissect.ntfs, dissect.fat, dissect.extfs, dissect.apfs; "
+        "print('OK')"
+    )
     proc = subprocess.run(
         [str(py_exe), "-I", "-c", check_code],
         cwd=str(python_dir),
@@ -210,6 +214,9 @@ def copy_application_files(bundle_dir: Path) -> None:
     if not ico_src.is_file():
         create_default_ico(ico_src)
     shutil.copy2(ico_src, inst_out / "praetor.ico")
+    png_icon_src = ROOT_DIR / "frontend" / "public" / "praetor-icon.png"
+    if png_icon_src.is_file():
+        shutil.copy2(png_icon_src, inst_out / "praetor-icon.png")
 
     for fname in ("LICENSE", "README.md"):
         src = ROOT_DIR / fname
@@ -217,6 +224,82 @@ def copy_application_files(bundle_dir: Path) -> None:
             shutil.copy2(src, bundle_dir / fname)
 
     (bundle_dir / ".installed").write_text("PRAETOR-DFIR-WINDOWS-INSTALLED\n", encoding="utf-8")
+
+
+def bundle_sleuthkit_windows(bundle_dir: Path) -> None:
+    """Descarga y empaqueta los binarios oficiales de The Sleuth Kit para Windows (sin ventana CMD)."""
+    import json as _json
+    import re as _re
+
+    tsk_dir = bundle_dir / "sleuthkit"
+    if (tsk_dir / "fls.exe").is_file() or (tsk_dir / "bin" / "fls.exe").is_file():
+        print("[*] Binarios Sleuth Kit ya presentes en el bundle.")
+        return
+
+    tsk_dir.mkdir(parents=True, exist_ok=True)
+    # Comprobar si ya existen localmente en tools/sleuthkit
+    local_tsk = ROOT_DIR / "tools" / "sleuthkit"
+    if (local_tsk / "fls.exe").is_file() or (local_tsk / "bin" / "fls.exe").is_file():
+        print(f"[*] Copiando binarios Sleuth Kit desde {local_tsk}...")
+        shutil.copytree(local_tsk, tsk_dir, dirs_exist_ok=True)
+        return
+
+    print("[*] Descargando binarios oficiales de The Sleuth Kit (sleuthkit/sleuthkit)...")
+    rel_req = urllib.request.Request(
+        "https://github.com/sleuthkit/sleuthkit/releases/latest",
+        headers={"User-Agent": "PRAETOR-DFIR-Builder/1.0"},
+    )
+    with urllib.request.urlopen(rel_req, timeout=20) as resp:
+        final_url = resp.geturl()
+    tag = final_url.rstrip("/").split("/")[-1]
+    assets_url = f"https://github.com/sleuthkit/sleuthkit/releases/expanded_assets/{tag}"
+    assets_req = urllib.request.Request(assets_url, headers={"User-Agent": "PRAETOR-DFIR-Builder/1.0"})
+    with urllib.request.urlopen(assets_req, timeout=20) as resp:
+        html = resp.read().decode("utf-8", errors="replace")
+
+    matches = _re.findall(r'href="([^"]*sleuthkit-[^"]*win32\.zip)"', html, flags=_re.IGNORECASE)
+    if not matches:
+        # Fallback directo a API GitHub si HTML no expone el enlace
+        api_req = urllib.request.Request(
+            "https://api.github.com/repos/sleuthkit/sleuthkit/releases/latest",
+            headers={"User-Agent": "PRAETOR-DFIR-Builder/1.0", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(api_req, timeout=20) as resp:
+            data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+        dl_url = next(
+            (str(a["browser_download_url"]) for a in (data.get("assets") or []) if _re.search(r"win32\.zip$", str(a.get("name") or ""), _re.IGNORECASE)),
+            "",
+        )
+    else:
+        href = matches[0]
+        dl_url = href if href.startswith("http") else f"https://github.com{href}"
+
+    if not dl_url:
+        raise RuntimeError("No se encontró sleuthkit-*-win32.zip en las releases de sleuthkit/sleuthkit.")
+
+    zip_path = bundle_dir / "sleuthkit-win32.zip"
+    _download(dl_url, zip_path)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(tsk_dir)
+    zip_path.unlink(missing_ok=True)
+
+    # Aplanar carpeta contenedora única (ej. sleuthkit-4.15.0-win32/)
+    entries = [p for p in tsk_dir.iterdir() if p.name != "__MACOSX"]
+    if len(entries) == 1 and entries[0].is_dir():
+        inner = entries[0]
+        for child in inner.iterdir():
+            dest = tsk_dir / child.name
+            if dest.exists():
+                if dest.is_dir():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            shutil.move(str(child), str(dest))
+        inner.rmdir()
+
+    if not ((tsk_dir / "fls.exe").is_file() or (tsk_dir / "bin" / "fls.exe").is_file()):
+        raise RuntimeError("La extracción de Sleuth Kit no contiene fls.exe.")
+    print("[OK] Binarios Sleuth Kit empaquetados en dist/PRAETOR-DFIR-bundle/sleuthkit.")
 
 
 def find_inno_setup_compiler() -> Path | None:
@@ -249,6 +332,7 @@ def build_installer(py_version: str = DEFAULT_PY_VERSION, skip_python: bool = Fa
 
     ensure_frontend_dist()
     copy_application_files(BUNDLE_DIR)
+    bundle_sleuthkit_windows(BUNDLE_DIR)
 
     py_dir = BUNDLE_DIR / "python"
     if not skip_python:

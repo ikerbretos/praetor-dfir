@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     """Parámetros globales de configuración de la plataforma."""
 
     app_name: str = "PRAETOR DFIR"
-    app_version: str = "0.1.0"
+    app_version: str = "1.1.0"
     app_slogan: str = "Rigor pericial. Precisión absoluta."
     github_repo: str = "ikerbretos/praetor-dfir"
     github_token: str = ""

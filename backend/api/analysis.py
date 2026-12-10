@@ -1,6 +1,7 @@
 """Endpoints REST para consultas paginadas (artifacts, timeline, alerts) y CRUD de bookmarks."""
 
 from pathlib import Path
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -8,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from backend.core.audit import log_audit_event, utc_now_iso
 from backend.core.case_manager import CaseManager
-from backend.core.database import get_case_db
+from backend.core.database import get_case_db, rebuild_fts_indexes
 
 router = APIRouter(prefix="/api/cases/{case_id}", tags=["analysis"])
 case_manager = CaseManager()
@@ -1122,3 +1123,186 @@ def delete_bookmark(case_id: str, bookmark_id: int, examiner: str = "perito") ->
         module="bookmarks",
         details={"bookmark_id": bookmark_id},
     )
+
+
+@router.post("/search/rebuild-fts")
+def rebuild_case_fts(case_id: str, actor: str = "perito") -> dict[str, Any]:
+    db_path = _get_case_db_path(case_id)
+    counts = rebuild_fts_indexes(db_path)
+    log_audit_event(
+        case_db_path=db_path,
+        actor=actor,
+        action="fts_rebuilt",
+        module="search",
+        details=counts,
+    )
+    return {"status": "rebuilt", **counts}
+
+
+def _sanitize_fts_query(raw_q: str) -> str:
+    """Convierte cualquier texto (rutas Windows, IPs:puerto, emails) en consulta FTS5 segura."""
+    tokens = re.findall(r"[0-9A-Za-zÀ-ÿ_]+", (raw_q or "").strip())
+    if not tokens:
+        return ""
+    return " ".join(f'"{t}"*' for t in tokens[:8])
+
+
+@router.get("/search/global")
+def global_case_search(
+    case_id: str,
+    q: str = Query(..., min_length=1),
+    limit: int = Query(10, ge=1, le=50),
+) -> dict[str, Any]:
+    db_path = _get_case_db_path(case_id)
+    raw_q = q.strip()
+    fts_expr = _sanitize_fts_query(raw_q)
+    like_expr = f"%{raw_q}%"
+
+    artifacts_hits: list[dict[str, Any]] = []
+    emails_hits: list[dict[str, Any]] = []
+    timeline_hits: list[dict[str, Any]] = []
+    bookmarks_hits: list[dict[str, Any]] = []
+    evidences_hits: list[dict[str, Any]] = []
+
+    with get_case_db(db_path) as conn:
+        # 1. Artefactos y correos desde artifacts_fts (con fallback LIKE si no hay tokens alfanuméricos)
+        if fts_expr:
+            art_rows = conn.execute(
+                """
+                SELECT a.id, a.evidence_id, a.artifact_type, a.source_module, a.timestamp_utc, a.name, a.path, a.user, a.summary, a.severity
+                FROM artifacts a
+                JOIN artifacts_fts f ON f.rowid = a.id
+                WHERE artifacts_fts MATCH ?
+                ORDER BY a.timestamp_utc DESC, a.id DESC
+                LIMIT ?
+                """,
+                (fts_expr, limit * 3),
+            ).fetchall()
+        else:
+            art_rows = conn.execute(
+                """
+                SELECT id, evidence_id, artifact_type, source_module, timestamp_utc, name, path, user, summary, severity
+                FROM artifacts
+                WHERE name LIKE ? OR path LIKE ? OR summary LIKE ?
+                ORDER BY timestamp_utc DESC, id DESC
+                LIMIT ?
+                """,
+                (like_expr, like_expr, like_expr, limit * 3),
+            ).fetchall()
+
+        for r in art_rows:
+            item = dict(r)
+            is_mail = item["artifact_type"] == "email_message" or item["source_module"] == "email_parser"
+            entry = {
+                "id": item["id"],
+                "kind": "email" if is_mail else "artifact",
+                "title": item["name"] or item["artifact_type"],
+                "subtitle": item["path"] or item["user"] or item["source_module"],
+                "snippet": item["summary"] or item["path"] or "",
+                "timestamp_utc": item["timestamp_utc"] or "",
+                "severity": item["severity"],
+                "evidence_id": item["evidence_id"] or "",
+                "source_module": item["source_module"],
+            }
+            if is_mail and len(emails_hits) < limit:
+                emails_hits.append(entry)
+            elif not is_mail and len(artifacts_hits) < limit:
+                artifacts_hits.append(entry)
+
+        # 2. Timeline FTS5
+        if fts_expr:
+            tl_rows = conn.execute(
+                """
+                SELECT t.id, t.evidence_id, t.timestamp_utc, t.source, t.event_type, t.description, t.artifact_id
+                FROM timeline_events t
+                JOIN timeline_fts tf ON tf.rowid = t.id
+                WHERE timeline_fts MATCH ?
+                ORDER BY t.timestamp_utc DESC, t.id DESC
+                LIMIT ?
+                """,
+                (fts_expr, limit),
+            ).fetchall()
+        else:
+            tl_rows = conn.execute(
+                """
+                SELECT id, evidence_id, timestamp_utc, source, event_type, description, artifact_id
+                FROM timeline_events
+                WHERE description LIKE ? OR source LIKE ?
+                ORDER BY timestamp_utc DESC, id DESC
+                LIMIT ?
+                """,
+                (like_expr, like_expr, limit),
+            ).fetchall()
+
+        for r in tl_rows:
+            item = dict(r)
+            timeline_hits.append({
+                "id": item["id"],
+                "kind": "timeline",
+                "title": f"[{item['source']}] {item['event_type']}",
+                "subtitle": item["timestamp_utc"] or "",
+                "snippet": item["description"] or "",
+                "timestamp_utc": item["timestamp_utc"] or "",
+                "artifact_id": item["artifact_id"],
+                "evidence_id": item["evidence_id"] or "",
+            })
+
+        # 3. Marcadores (título, notas, tags)
+        bm_rows = conn.execute(
+            """
+            SELECT id, target_type, target_id, title, notes, tags, examiner, created_at_utc
+            FROM bookmarks
+            WHERE title LIKE ? OR notes LIKE ? OR tags LIKE ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (like_expr, like_expr, like_expr, limit),
+        ).fetchall()
+        for r in bm_rows:
+            item = dict(r)
+            bookmarks_hits.append({
+                "id": item["id"],
+                "kind": "bookmark",
+                "title": item["title"],
+                "subtitle": item["tags"] or item["target_type"],
+                "snippet": item["notes"] or f"{item['target_type']} #{item['target_id']}",
+                "timestamp_utc": item["created_at_utc"] or "",
+                "target_type": item["target_type"],
+                "target_id": item["target_id"],
+            })
+
+        # 4. Evidencias (nombre, ruta, MD5, SHA-256)
+        ev_rows = conn.execute(
+            """
+            SELECT evidence_id, name, source_path, evidence_type, md5, sha256, acquired_at_utc
+            FROM evidences
+            WHERE name LIKE ? OR source_path LIKE ? OR md5 LIKE ? OR sha256 LIKE ?
+            ORDER BY acquired_at_utc ASC
+            LIMIT ?
+            """,
+            (like_expr, like_expr, like_expr, like_expr, limit),
+        ).fetchall()
+        for r in ev_rows:
+            item = dict(r)
+            evidences_hits.append({
+                "id": item["evidence_id"],
+                "kind": "evidence",
+                "title": f"{item['name']} ({item['evidence_type']})",
+                "subtitle": item["source_path"],
+                "snippet": f"SHA256: {item['sha256'] or 'N/A'} | MD5: {item['md5'] or 'N/A'}",
+                "timestamp_utc": item["acquired_at_utc"] or "",
+                "evidence_id": item["evidence_id"],
+            })
+
+    total_count = len(artifacts_hits) + len(emails_hits) + len(timeline_hits) + len(bookmarks_hits) + len(evidences_hits)
+    return {
+        "query": raw_q,
+        "total_count": total_count,
+        "groups": {
+            "artifacts": artifacts_hits,
+            "emails": emails_hits,
+            "timeline": timeline_hits,
+            "bookmarks": bookmarks_hits,
+            "evidences": evidences_hits,
+        },
+    }

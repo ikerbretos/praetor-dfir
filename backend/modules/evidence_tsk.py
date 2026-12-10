@@ -1,20 +1,24 @@
-"""Módulo de acceso directo a evidencias forenses (.E01 multisegmento / .dd / .raw via pyewf + pytsk3 o carpetas)."""
+"""Módulo de acceso directo a evidencias forenses (.E01/.dd/.raw/.img/.vmdk/.vhdx) vía Dissect + TSK CLI."""
 
 from datetime import datetime, timezone
-import importlib
 import os
 from pathlib import Path
 from typing import Any
 
 from backend.core.audit import utc_now_iso
 from backend.core.database import get_case_db
+from backend.core.forensic_image import (
+    E01_EXTS,
+    IMAGE_EXTS,
+    RAW_IMAGE_EXTS,
+    VM_IMAGE_EXTS,
+    ForensicImageSession,
+    find_tsk_binary,
+    is_dissect_available,
+)
 from backend.core.taxonomy import classify_artifact
 from backend.modules.base import ForensicPlugin, PluginRunResult, PluginStatus
 from backend.modules.common import finish_module_run, insert_artifacts_batch, start_module_run
-
-E01_EXTS = {".e01", ".ex01", ".s01", ".l01"}
-RAW_IMAGE_EXTS = {".dd", ".raw", ".img", ".001", ".bin", ".dmg"}
-IMAGE_EXTS = E01_EXTS | RAW_IMAGE_EXTS
 
 MAX_EXTRACT_FILE_BYTES = 50 * 1024 * 1024  # 50 MB por artefacto relevante
 MAX_EXTRACT_FILES = 3000
@@ -133,47 +137,6 @@ def _ts_to_iso(ts: int | float | None) -> str | None:
         return None
 
 
-def _detect_fs_label(pytsk3: Any, fs_info: Any) -> str:
-    ftype = getattr(getattr(fs_info, "info", None), "ftype", None)
-    if ftype is None:
-        return "desconocido"
-
-    mapping = [
-        ("TSK_FS_TYPE_NTFS", "NTFS"),
-        ("TSK_FS_TYPE_NTFS_DETECT", "NTFS"),
-        ("TSK_FS_TYPE_EXT4", "ext4"),
-        ("TSK_FS_TYPE_EXT3", "ext3"),
-        ("TSK_FS_TYPE_EXT2", "ext2"),
-        ("TSK_FS_TYPE_EXT_DETECT", "ext"),
-        ("TSK_FS_TYPE_FAT32", "FAT32"),
-        ("TSK_FS_TYPE_FAT16", "FAT16"),
-        ("TSK_FS_TYPE_FAT12", "FAT12"),
-        ("TSK_FS_TYPE_FAT_DETECT", "FAT"),
-        ("TSK_FS_TYPE_EXFAT", "exFAT"),
-        ("TSK_FS_TYPE_ISO9660", "ISO9660"),
-        ("TSK_FS_TYPE_HFS", "HFS+"),
-    ]
-    for attr, label in mapping:
-        val = getattr(pytsk3, attr, None)
-        if val is not None and ftype == val:
-            return label
-
-    raw_str = str(ftype).upper()
-    for token, label in (
-        ("NTFS", "NTFS"),
-        ("EXT4", "ext4"),
-        ("EXT3", "ext3"),
-        ("EXT2", "ext2"),
-        ("FAT32", "FAT32"),
-        ("FAT16", "FAT16"),
-        ("EXFAT", "exFAT"),
-        ("HFS", "HFS+"),
-    ):
-        if token in raw_str:
-            return label
-    return str(ftype)
-
-
 def _is_relevant_forensic_file(path_str: str, name_str: str, size_bytes: int) -> bool:
     if size_bytes <= 0 or size_bytes > MAX_EXTRACT_FILE_BYTES:
         return False
@@ -229,141 +192,45 @@ def _is_relevant_forensic_file(path_str: str, name_str: str, size_bytes: int) ->
     return False
 
 
-def _import_forensic_libs(require_pyewf: bool) -> tuple[Any, Any]:
-    missing: list[str] = []
-    pytsk3_mod = None
-    pyewf_mod = None
-
-    try:
-        pytsk3_mod = importlib.import_module("pytsk3")
-    except ImportError:
-        missing.append("pytsk3")
-
-    if require_pyewf:
-        try:
-            pyewf_mod = importlib.import_module("pyewf")
-        except ImportError:
-            missing.append("pyewf")
-
-    if missing:
-        if len(missing) == 2:
-            raise RuntimeError(
-                "Faltan las librerías 'pytsk3' y 'pyewf' para analizar imágenes .E01 sin montarlas. "
-                "Instala con: pip install pytsk3 pyewf-python (o libewf-python)."
-            )
-        if "pytsk3" in missing:
-            raise RuntimeError(
-                "Falta la librería 'pytsk3' para analizar imágenes forenses (.E01/.dd/.raw). "
-                "Instala con: pip install pytsk3."
-            )
-        raise RuntimeError(
-            "Falta la librería 'pyewf' para abrir imágenes EnCase (.E01). "
-            "Instala con: pip install pyewf-python (o libewf-python)."
-        )
-
-    return pytsk3_mod, pyewf_mod
-
-
-def _open_ewf_img_info(pytsk3: Any, pyewf: Any, evidence_path: Path) -> tuple[Any, Any]:
-    try:
-        filenames = pyewf.glob(str(evidence_path))
-        ewf_handle = pyewf.handle()
-        ewf_handle.open(filenames)
-    except OSError as exc:
-        msg = str(exc).lower()
-        if "missing segment" in msg or "segment file" in msg or "unable to open" in msg:
-            raise RuntimeError(
-                "Imagen E01 incompleta: faltan archivos de segmento (.E02, .E03...) en la carpeta de origen"
-            ) from exc
-        raise RuntimeError(f"Error al abrir la imagen E01 con pyewf: {exc}") from exc
-
-    base_cls = getattr(pytsk3, "Img_Info", object)
-
-    class _EWFImgInfo(base_cls):  # type: ignore[valid-type, misc]
-        def __init__(self, handle: Any) -> None:
-            self._ewf_handle = handle
-            try:
-                super().__init__(url="", type=getattr(pytsk3, "TSK_IMG_TYPE_EXTERNAL", 0))
-            except TypeError:
-                try:
-                    super().__init__()
-                except Exception:
-                    pass
-
-        def close(self) -> None:
-            self._ewf_handle.close()
-
-        def read(self, offset: int, size: int) -> bytes:
-            self._ewf_handle.seek(offset)
-            return self._ewf_handle.read(size)
-
-        def get_size(self) -> int:
-            return int(self._ewf_handle.get_media_size())
-
-    return _EWFImgInfo(ewf_handle), ewf_handle
-
-
-def _open_filesystems(pytsk3: Any, img_info: Any) -> list[tuple[int, Any]]:
-    """Abre particiones válidas con Volume_Info y hace fallback automático a FS_Info(offset=0)."""
-    fs_handles: list[tuple[int, Any]] = []
-    try:
-        volume = pytsk3.Volume_Info(img_info)
-        block_size = int(getattr(getattr(volume, "info", None), "block_size", 512) or 512)
-        alloc_flag = getattr(pytsk3, "TSK_VS_PART_FLAG_ALLOC", 1)
-        for part in volume:
-            if int(getattr(part, "len", 0) or 0) <= 0:
-                continue
-            flags = getattr(part, "flags", alloc_flag)
-            if flags & alloc_flag:
-                offset_bytes = int(part.start) * block_size
-                try:
-                    fs_handles.append((offset_bytes, pytsk3.FS_Info(img_info, offset=offset_bytes)))
-                except Exception:
-                    continue
-    except Exception:
-        pass
-
-    if not fs_handles:
-        fs_handles.append((0, pytsk3.FS_Info(img_info, offset=0)))
-
-    return fs_handles
-
-
 class EvidenceTSKPlugin(ForensicPlugin):
     module_id = "tsk_evidence"
-    name = "Explorador Directo de Imágenes (.E01 / .dd / TSK)"
+    name = "Explorador Directo de Imágenes (.E01 / .dd / Dissect + TSK)"
     category = "filesystem"
-    description = "Acceso no destructivo directo a imágenes .E01/.dd/.raw (pyewf + pytsk3) o carpetas montadas."
-    executable_name = "python"
+    description = "Acceso no destructivo a imágenes .E01/.dd/.raw/.img/.vmdk/.vhdx mediante motor dual Dissect + The Sleuth Kit."
+    executable_name = "fls.exe"
     download_url = ""
-    github_repo = "py4n6/pytsk"
-    install_method = "builtin"
+    github_repo = "sleuthkit/sleuthkit"
+    install_method = "github"
+    asset_pattern = r"sleuthkit-.*-win32\.zip$"
+    asset_patterns = {
+        "windows": r"sleuthkit-.*-win32\.zip$",
+        "linux": r"sleuthkit-.*\.tar\.gz$",
+        "macos": r"sleuthkit-.*\.tar\.gz$",
+        "any": r"sleuthkit-.*-win32\.zip$",
+    }
     report_category = "Sistema de Archivos"
     report_priority = 3
     is_raw_filesystem = True
     supported_host_os = ["windows", "linux", "macos"]
     supported_target_os = ["any"]
-    install_hint_windows = "pip install pytsk3 pyewf-python"
-    install_hint_linux = "pip install pytsk3 libewf-python"
+    install_hint_windows = "Motor Dissect incluido; opcionalmente instala binarios Sleuth Kit desde Configuración → Módulos Forenses."
+    install_hint_linux = "Motor Dissect incluido; opcionalmente instala sleuthkit con apt/dnf."
+    version_args = ["-V"]
 
     def check_availability(self, custom_path: str | None = None) -> PluginStatus:
-        missing: list[str] = []
-        for mod_name in ("pytsk3", "pyewf"):
-            try:
-                importlib.import_module(mod_name)
-            except ImportError:
-                missing.append(mod_name)
-
-        ver = (
-            "pytsk3 + pyewf activos (.E01/.dd/.raw sin montaje externo)"
-            if not missing
-            else f"Faltan librerías para imágenes: {', '.join(missing)} (solo modo carpeta disponible)"
-        )
+        dissect_ok = is_dissect_available()
+        fls_bin = find_tsk_binary("fls")
+        parts: list[str] = []
+        if dissect_ok:
+            parts.append("Dissect (E01/RAW/VMDK/VHDX + NTFS/FAT/EXT4/APFS)")
+        if fls_bin:
+            parts.append(f"TSK CLI ({fls_bin.name})")
+        ver = " + ".join(parts) if parts else "Modo carpeta (instala Sleuth Kit o Dissect)"
         return self._build_status(
-            is_available=True,
-            resolved_path="pytsk3",
+            is_available=dissect_ok or bool(fls_bin),
+            resolved_path=str(fls_bin) if fls_bin else ("dissect" if dissect_ok else ""),
             version=ver,
-            executable_name="pytsk3+pyewf",
+            executable_name=fls_bin.name if fls_bin else "dissect",
         )
 
     def run(
@@ -423,8 +290,6 @@ class EvidenceTSKPlugin(ForensicPlugin):
                 }
             )
 
-        ewf_handle = None
-        img_info = None
         try:
             if evidence_path.is_dir():
                 fs_types.add("directory")
@@ -439,95 +304,40 @@ class EvidenceTSKPlugin(ForensicPlugin):
                     except Exception:
                         continue
             elif evidence_path.is_file():
-                ext = evidence_path.suffix.lower()
-                is_e01 = ext in E01_EXTS
-                pytsk3, pyewf = _import_forensic_libs(require_pyewf=is_e01)
-
-                if is_e01:
-                    img_info, ewf_handle = _open_ewf_img_info(pytsk3, pyewf, evidence_path)
-                else:
-                    img_info = pytsk3.Img_Info(str(evidence_path))
-
-                fs_handles = _open_filesystems(pytsk3, img_info)
-                reg_type = getattr(pytsk3, "TSK_FS_META_TYPE_REG", 1)
-                dir_type = getattr(pytsk3, "TSK_FS_META_TYPE_DIR", 2)
-
-                for offset_bytes, fs_info in fs_handles:
-                    fs_label = _detect_fs_label(pytsk3, fs_info)
-                    fs_types.add(fs_label)
-
-                    stack: list[str] = ["/"]
-                    visited_dirs: set[str] = set()
-                    while stack and len(rows) < max_files:
-                        cur_dir = stack.pop()
-                        if cur_dir in visited_dirs:
-                            continue
-                        visited_dirs.add(cur_dir)
-
-                        cur_low = cur_dir.lower()
-                        if any(noise.rstrip("/") == cur_low.rstrip("/") or noise in f"{cur_low}/" for noise in EXCLUDED_OS_NOISE_DIRS):
-                            continue
-
-                        try:
-                            directory = fs_info.open_dir(path=cur_dir)
-                        except Exception:
-                            continue
-
-                        for entry in directory:
-                            if len(rows) >= max_files:
-                                break
+                with ForensicImageSession(evidence_path) as session:
+                    fs_types.update(session.fs_labels)
+                    for full_path, name_str, size_b, ts_iso, mtime_raw, fs_label, offset_bytes, read_fn in session.iter_files_recursive(
+                        max_files=max_files,
+                        excluded_dirs=EXCLUDED_OS_NOISE_DIRS,
+                    ):
+                        add_row(
+                            full_path,
+                            name_str,
+                            ts_iso,
+                            size_b,
+                            {"fs_type": fs_label, "offset": offset_bytes, "engine": session.engine_name},
+                        )
+                        if extracted_count < MAX_EXTRACT_FILES and _is_relevant_forensic_file(full_path, name_str, size_b):
                             try:
-                                raw_name = getattr(getattr(entry, "info", None), "name", None)
-                                name_bytes = getattr(raw_name, "name", b"")
-                                name_str = (
-                                    name_bytes.decode("utf-8", errors="replace")
-                                    if isinstance(name_bytes, (bytes, bytearray))
-                                    else str(name_bytes)
-                                )
-                                if not name_str or name_str in (".", "..", "$OrphanFiles"):
-                                    continue
-
-                                meta = getattr(entry.info, "meta", None)
-                                if meta is None:
-                                    continue
-
-                                full_path = f"{cur_dir.rstrip('/')}/{name_str}" if cur_dir != "/" else f"/{name_str}"
-                                m_type = getattr(meta, "type", None)
-
-                                if m_type == dir_type:
-                                    stack.append(full_path)
-                                elif m_type == reg_type:
-                                    size_b = int(getattr(meta, "size", 0) or 0)
-                                    mtime_raw = getattr(meta, "mtime", None)
-                                    ts_iso = _ts_to_iso(mtime_raw)
-                                    add_row(full_path, name_str, ts_iso, size_b, {"fs_type": fs_label, "offset": offset_bytes})
-
-                                    if extracted_count < MAX_EXTRACT_FILES and _is_relevant_forensic_file(full_path, name_str, size_b):
-                                        try:
-                                            rel = full_path.lstrip("/\\").replace(":", "")
-                                            dest = extract_dir / rel
-                                            dest.parent.mkdir(parents=True, exist_ok=True)
-                                            pos = 0
-                                            chunk_size = 1024 * 1024
-                                            with dest.open("wb") as out_f:
-                                                while pos < size_b:
-                                                    data = entry.read_random(pos, min(chunk_size, size_b - pos))
-                                                    if not data:
-                                                        break
-                                                    out_f.write(data)
-                                                    pos += len(data)
-                                            if mtime_raw and float(mtime_raw) > 0:
-                                                mt = float(mtime_raw)
-                                                os.utime(dest, (mt, mt))
-                                            extracted_count += 1
-                                        except Exception:
-                                            continue
+                                rel = full_path.lstrip("/\\").replace(":", "")
+                                dest = extract_dir / rel
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                data = read_fn()
+                                dest.write_bytes(data)
+                                if mtime_raw and float(mtime_raw) > 0:
+                                    mt = float(mtime_raw)
+                                    os.utime(dest, (mt, mt))
+                                extracted_count += 1
                             except Exception:
                                 continue
             else:
                 raise FileNotFoundError(f"Ruta de evidencia no encontrada: {evidence_path}")
 
-            detected_os = "macos" if (os_flags["macos"] or "HFS+" in fs_types or "APFS" in fs_types) else ("linux" if os_flags["linux"] and not os_flags["windows"] else ("windows" if os_flags["windows"] else "unknown"))
+            detected_os = (
+                "macos"
+                if (os_flags["macos"] or "HFS+" in fs_types or "APFS" in fs_types)
+                else ("linux" if os_flags["linux"] and not os_flags["windows"] else ("windows" if os_flags["windows"] else "unknown"))
+            )
             if detected_os != "unknown":
                 now_utc = utc_now_iso()
                 with get_case_db(case_db_path) as conn:
@@ -559,14 +369,3 @@ class EvidenceTSKPlugin(ForensicPlugin):
         except Exception as exc:
             finish_module_run(case_db_path, run_id, self.module_id, "failed", 0, error_message=str(exc), actor=actor)
             return PluginRunResult(module_id=self.module_id, success=False, error_message=str(exc))
-        finally:
-            try:
-                if img_info is not None and hasattr(img_info, "close"):
-                    img_info.close()
-            except Exception:
-                pass
-            try:
-                if ewf_handle is not None and hasattr(ewf_handle, "close"):
-                    ewf_handle.close()
-            except Exception:
-                pass

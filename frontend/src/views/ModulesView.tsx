@@ -1,12 +1,15 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
+  Eraser,
   FolderPlus,
   Loader2,
   Mail,
   Play,
   SearchCode,
+  Sparkles,
   Terminal,
 } from "lucide-react";
 import {
@@ -32,22 +35,85 @@ function nowHms(): string {
   return d.toTimeString().slice(0, 8);
 }
 
+type ToolMetaInfo = {
+  install_hint: string;
+  installed: boolean;
+  can_install: boolean;
+  supported_host_os: string[];
+  supported_target_os: string[];
+};
+
+const PROFILE_DEFS: { key: "windows" | "linux" | "macos" | "email"; label: string }[] = [
+  { key: "windows", label: "Análisis Completo Windows" },
+  { key: "linux", label: "Análisis Completo Linux" },
+  { key: "macos", label: "Análisis Completo macOS" },
+  { key: "email", label: "Análisis de Correo" },
+];
+
 export const ModulesView: React.FC<ModulesViewProps> = ({
   activeCase,
   onOpenExplorer,
   onOpenEmails,
 }) => {
   const [modules, setModules] = useState<PluginStatus[]>([]);
-  const [toolsMeta, setToolsMeta] = useState<Record<string, { install_hint: string }>>({});
+  const [toolsMeta, setToolsMeta] = useState<Record<string, ToolMetaInfo>>({});
   const [evidences, setEvidences] = useState<EvidenceItem[]>([]);
   const [selectedEvId, setSelectedEvId] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
+  const [detectedOs, setDetectedOs] = useState<string>("unknown");
+  const [detectedOsLabel, setDetectedOsLabel] = useState<string>("");
+  const [activeProfileKey, setActiveProfileKey] = useState<string>("");
+  const [missingProfileIds, setMissingProfileIds] = useState<string[]>([]);
+  const [installingMissing, setInstallingMissing] = useState(false);
+  const [missingInstallStep, setMissingInstallStep] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const [liveTask, setLiveTask] = useState<AnalysisStatusResponse | null>(null);
   const [eventsLog, setEventsLog] = useState<AnalysisTaskEvent[]>([]);
   const activeTaskIdRef = useRef<string>("");
+
+  const refreshModulesCatalog = useCallback(async () => {
+    const [mods, st] = await Promise.all([api.listModules(), api.getToolsStatus()]);
+    setModules(mods);
+    const tMap: Record<string, ToolMetaInfo> = {};
+    st.tools.forEach((t) => {
+      tMap[t.module_id] = {
+        install_hint: t.install_hint,
+        installed: t.installed,
+        can_install: Boolean(t.can_install),
+        supported_host_os: t.supported_host_os || ["windows", "linux", "macos"],
+        supported_target_os: t.supported_target_os || ["any"],
+      };
+    });
+    setToolsMeta(tMap);
+    return { mods, st, tMap };
+  }, []);
+
+  const applyQuickProfile = useCallback(
+    async (profileKey: "windows" | "linux" | "macos" | "email", metaOverride?: Record<string, ToolMetaInfo>) => {
+      setErrorMsg("");
+      setActiveProfileKey(profileKey);
+      const rec = await api.getRecommendedModules(profileKey);
+      const targetIds = rec.recommended_modules || [];
+      const map = metaOverride || toolsMeta;
+      const ready: string[] = [];
+      const missing: string[] = [];
+      targetIds.forEach((id) => {
+        const tm = map[id];
+        const mod = modules.find((m) => m.module_id === id);
+        const isInstalled = tm ? tm.installed : Boolean(mod?.is_available);
+        if (isInstalled) {
+          ready.push(id);
+        } else if (tm?.can_install) {
+          missing.push(id);
+        }
+      });
+      setSelected(ready);
+      setMissingProfileIds(missing);
+    },
+    [modules, toolsMeta],
+  );
 
   const loadEvidences = async (): Promise<EvidenceItem[]> => {
     const evs = await api.listEvidences(activeCase.case_id);
@@ -56,6 +122,7 @@ export const ModulesView: React.FC<ModulesViewProps> = ({
       setSelectedEvId(evs[0].evidence_id);
       if (isEmailEvidence(evs[0])) {
         setSelected(["email_parser"]);
+        setMissingProfileIds([]);
       }
     }
     return evs;
@@ -67,20 +134,30 @@ export const ModulesView: React.FC<ModulesViewProps> = ({
       if (cancelled) return;
       setModules(mods);
       setEvidences(evs);
-      const tMap: Record<string, { install_hint: string }> = {};
+      const tMap: Record<string, ToolMetaInfo> = {};
       st.tools.forEach((t) => {
-        tMap[t.module_id] = { install_hint: t.install_hint };
+        tMap[t.module_id] = {
+          install_hint: t.install_hint,
+          installed: t.installed,
+          can_install: Boolean(t.can_install),
+          supported_host_os: t.supported_host_os || ["windows", "linux", "macos"],
+          supported_target_os: t.supported_target_os || ["any"],
+        };
       });
       setToolsMeta(tMap);
       const activeEv = evs.find((e) => e.evidence_id === selectedEvId) || evs[0];
       if (!selectedEvId && evs.length > 0) {
         setSelectedEvId(evs[0].evidence_id);
       }
+      const tos = (stats.target_os || "unknown").toLowerCase();
+      setDetectedOs(tos);
+      setDetectedOsLabel(stats.os_label || "");
       if (isEmailEvidence(activeEv)) {
         setSelected(["email_parser"]);
+        setActiveProfileKey("email");
+        setMissingProfileIds([]);
         return;
       }
-      const tos = stats.target_os;
       if (tos === "windows" || tos === "linux" || tos === "macos") {
         const compat = st.tools
           .filter((t) => t.installed && (t.supported_target_os.includes("any") || t.supported_target_os.includes(tos)))
@@ -282,6 +359,47 @@ export const ModulesView: React.FC<ModulesViewProps> = ({
     }
   };
 
+  const installMissingProfileModules = async () => {
+    if (missingProfileIds.length === 0 || installingMissing) return;
+    setErrorMsg("");
+    try {
+      const res = await api.installModulesBatch(missingProfileIds);
+      if (res.status === "already_running") {
+        setMissingInstallStep("Ya hay una instalación en curso...");
+      } else {
+        setMissingInstallStep(`Instalando ${res.total} módulos del perfil...`);
+      }
+      setInstallingMissing(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (!installingMissing) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await api.getInstallStatus();
+        if (cancelled) return;
+        setMissingInstallStep(st.step || "Instalando módulos del perfil...");
+        if (!st.running) {
+          setInstallingMissing(false);
+          const { tMap } = await refreshModulesCatalog();
+          if (activeProfileKey === "windows" || activeProfileKey === "linux" || activeProfileKey === "macos" || activeProfileKey === "email") {
+            await applyQuickProfile(activeProfileKey, tMap);
+          }
+        }
+      } catch {
+        // Ignorar fallo puntual de polling
+      }
+    }, 900);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [installingMissing, activeProfileKey, applyQuickProfile, refreshModulesCatalog]);
+
   const isRunning = submitting || liveTask?.status === "running";
   const totalMods = liveTask?.total_modules || 0;
   const doneMods = liveTask?.completed_modules || 0;
@@ -292,6 +410,71 @@ export const ModulesView: React.FC<ModulesViewProps> = ({
   return (
     <div className="space-y-5">
       <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 space-y-3 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#F3F4F6]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-bold uppercase tracking-wide text-[#4B5563] mr-1">Perfiles de Análisis Rápido:</span>
+            {PROFILE_DEFS.map((prof) => (
+              <button
+                key={prof.key}
+                type="button"
+                disabled={isRunning}
+                onClick={() => applyQuickProfile(prof.key)}
+                className={`px-2.5 py-1 rounded text-xs font-semibold border transition-colors ${
+                  activeProfileKey === prof.key
+                    ? "bg-[#0B3DBA] text-white border-[#0B3DBA]"
+                    : "bg-[#F9FAFB] hover:bg-[#EFF6FF] text-[#111827] border-[#D1D5DB]"
+                }`}
+              >
+                {prof.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => {
+                setSelected([]);
+                setActiveProfileKey("");
+                setMissingProfileIds([]);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium border border-[#D1D5DB] text-[#6B7280] hover:text-[#111827] bg-white"
+            >
+              <Eraser className="w-3.5 h-3.5" /> Limpiar selección
+            </button>
+          </div>
+          {(detectedOs === "windows" || detectedOs === "linux" || detectedOs === "macos") && (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                <Sparkles className="w-3.5 h-3.5" />
+                SO detectado: {detectedOs === "windows" ? "Windows" : detectedOs === "linux" ? "Linux" : "macOS"}
+                {detectedOsLabel ? ` (${detectedOsLabel})` : ""}
+              </span>
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => applyQuickProfile(detectedOs as "windows" | "linux" | "macos")}
+                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                Aplicar perfil recomendado
+              </button>
+            </div>
+          )}
+        </div>
+        {missingProfileIds.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            <span>
+              <strong>{missingProfileIds.length} módulos del perfil seleccionado</strong> aún no están instalados ({missingProfileIds.join(", ")}). Puedes ejecutar los {selected.length} ya disponibles o instalarlos ahora:
+            </span>
+            <button
+              type="button"
+              disabled={installingMissing || isRunning}
+              onClick={installMissingProfileModules}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-semibold"
+            >
+              {installingMissing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+              {installingMissing ? (missingInstallStep || "Instalando...") : `Instalar faltantes del perfil (${missingProfileIds.length})`}
+            </button>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-3">
           <select
             value={selectedEvId}

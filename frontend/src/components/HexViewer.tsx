@@ -6,9 +6,11 @@ interface HexViewerProps {
   caseId: string;
   evidenceId: string;
   filePath: string;
+  partitionIndex?: number | null;
+  vssIndex?: number | null;
 }
 
-export const HexViewer: React.FC<HexViewerProps> = ({ caseId, evidenceId, filePath }) => {
+export const HexViewer: React.FC<HexViewerProps> = ({ caseId, evidenceId, filePath, partitionIndex, vssIndex }) => {
   const [tab, setTab] = useState<"hex" | "strings" | "meta">("hex");
   const [offset, setOffset] = useState(0);
   const [chunkLen, setChunkLen] = useState(4096);
@@ -29,7 +31,7 @@ export const HexViewer: React.FC<HexViewerProps> = ({ caseId, evidenceId, filePa
     setLoading(true);
     setError("");
     api
-      .getFilesystemHex(caseId, evidenceId, filePath, offset, chunkLen)
+      .getFilesystemHex(caseId, evidenceId, filePath, offset, chunkLen, partitionIndex, vssIndex)
       .then((res) => {
         if (!cancelled) setData(res);
       })
@@ -42,7 +44,7 @@ export const HexViewer: React.FC<HexViewerProps> = ({ caseId, evidenceId, filePa
     return () => {
       cancelled = true;
     };
-  }, [caseId, evidenceId, filePath, offset, chunkLen]);
+  }, [caseId, evidenceId, filePath, offset, chunkLen, partitionIndex, vssIndex]);
 
   const handleBookmark = async () => {
     if (!data) return;

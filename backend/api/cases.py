@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.core.audit import get_audit_logs
+from backend.core.audit import get_audit_logs, verify_audit_chain
 from backend.core.case_manager import CaseManager
 from backend.core.demo_case import create_demo_case
 
@@ -101,6 +101,14 @@ def list_audit_logs(case_id: str, limit: int = 100, offset: int = 0, module: str
     if not case:
         raise HTTPException(status_code=404, detail="Caso no encontrado")
     return get_audit_logs(Path(case["db_path"]), limit=limit, offset=offset, module=module)
+
+
+@router.get("/{case_id}/audit/verify")
+def verify_case_audit(case_id: str) -> dict[str, Any]:
+    case = case_manager.get_case(case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Caso no encontrado")
+    return verify_audit_chain(Path(case["db_path"]))
 
 
 

@@ -1,16 +1,19 @@
 """Generador de Informes Periciales UNE 71506 de 8 Bloques 100% Dinámico (PDF y DOCX)."""
 
+import base64
 import html as html_lib
 import re
 from pathlib import Path
 from typing import Any
 
+from backend.core.config import REPO_ROOT
+
 from docx import Document
-from docx.shared import Pt, RGBColor
+from docx.shared import Inches, Pt, RGBColor
 from jinja2 import Template
 
 from backend.core.ai_reporter import get_executive_summary, get_report_sections_json
-from backend.core.audit import log_audit_event, utc_now_iso
+from backend.core.audit import log_audit_event, utc_now_iso, verify_audit_chain
 from backend.core.report_analytics import build_dynamic_case_analytics, to_madrid_time
 
 
@@ -89,7 +92,11 @@ HTML_8_BLOCKS_TEMPLATE = """<!DOCTYPE html>
 </head>
 <body>
   <div class="header-brand">
+    {% if brand_logo_uri %}
+    <div style="margin-bottom: 6px;"><img src="{{ brand_logo_uri }}" alt="PRAETOR DFIR" style="height: 36px; width: auto;" /></div>
+    {% else %}
     <div class="brand-title">PRAETOR DFIR</div>
+    {% endif %}
     <div class="brand-sub">Informe Pericial Informático Forense (UNE 71506) — {{ generated_madrid }}</div>
   </div>
 
@@ -141,14 +148,19 @@ HTML_8_BLOCKS_TEMPLATE = """<!DOCTYPE html>
   </table>
   {% endif %}
 
-  {% if used_modules %}
+  {% if used_modules or bookmarks_only %}
   <h1>4. Metodología y Herramientas Utilizadas</h1>
+  {% if bookmarks_only %}
+  <div class="box"><strong>Criterio de selección pericial:</strong> Este informe presenta exclusivamente la selección curada de hallazgos marcados por el perito ({{ bookmarks|length }} marcadores).</div>
+  {% endif %}
+  {% if used_modules %}
   <table>
     <tr><th style="width:28%">Herramienta / Módulo</th><th style="width:22%">Categoría</th><th style="width:50%">Descripción Metodológica</th></tr>
     {% for m in used_modules %}
     <tr><td><strong>{{ m.name }}</strong></td><td>{{ m.category }}</td><td>{{ m.description }}</td></tr>
     {% endfor %}
   </table>
+  {% endif %}
   {% endif %}
 
   {% if timeline %}
@@ -180,6 +192,26 @@ HTML_8_BLOCKS_TEMPLATE = """<!DOCTYPE html>
   {% endfor %}
   {% endif %}
 
+  {% if bookmarks %}
+  <h1>6B. Hallazgos Marcados por el Perito ({{ bookmarks|length }})</h1>
+  <table>
+    <tr>
+      <th style="width:18%">Categoría / Etiqueta</th>
+      <th style="width:22%">Fecha (Madrid / UTC)</th>
+      <th style="width:30%">Artefacto / Referencia y Hash</th>
+      <th style="width:30%">Nota Técnica del Perito</th>
+    </tr>
+    {% for b in bookmarks %}
+    <tr>
+      <td><strong>{{ b.category }}</strong>{% if b.tags %}<br/><span class="mono">{{ b.tags }}</span>{% endif %}</td>
+      <td class="mono">{{ b.ts_madrid }}<br/>{{ b.ts_utc }}</td>
+      <td><strong>{{ b.title }}</strong><br/><span class="mono">{{ b.source_ref }}</span>{% if b.hash_sha256 %}<br/><span class="mono">SHA256: {{ b.hash_sha256[:16] }}...</span>{% endif %}</td>
+      <td>{{ b.notes or 'Sin nota técnica adicional.' }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+
   <h1>7. Conclusiones Forenses</h1>
   <div class="box">{{ conclusiones_html | safe }}</div>
 
@@ -201,6 +233,59 @@ HTML_8_BLOCKS_TEMPLATE = """<!DOCTYPE html>
     {% endfor %}
   </ul>
   {% endif %}
+
+  {% if include_audit_trail and audit_chain %}
+  <h1>9. Anexo: Registro de Auditoría y Trazabilidad (UNE 71505 / 71506)</h1>
+  <div class="box">
+    <strong>Integridad de la cadena criptográfica SHA-256:</strong>
+    {% if audit_chain.valid %}VERIFICADA (Íntegra){% else %}ALERTA DE INTEGRIDAD (Rota en entrada #{{ audit_chain.broken_at_id }}){% endif %}
+    · <strong>Registros verificados:</strong> {{ audit_chain.verified_entries }} / {{ audit_chain.total_entries }}
+    <br/><span class="mono">Último hash (SHA-256): {{ audit_chain.last_hash }}</span>
+  </div>
+  {% if audit_logs %}
+  <table>
+    <tr>
+      <th style="width:22%">Timestamp (UTC)</th>
+      <th style="width:18%">Acción</th>
+      <th style="width:14%">Módulo</th>
+      <th style="width:30%">Detalle</th>
+      <th style="width:16%">Hash Entrada</th>
+    </tr>
+    {% for al in audit_logs[-100:] %}
+    <tr>
+      <td class="mono">{{ al.timestamp_utc }}</td>
+      <td class="mono">{{ al.action }}</td>
+      <td class="mono">{{ al.module }}</td>
+      <td class="mono">{{ (al.details_json or '')[:140] }}</td>
+      <td class="mono">{{ (al.entry_hash or '')[:16] }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% if timestamps %}
+  <h2>Sellos de Tiempo Cualificados / RFC 3161 ({{ timestamps|length }})</h2>
+  <table>
+    <tr>
+      <th style="width:20%">Timestamp (UTC)</th>
+      <th style="width:14%">Objetivo</th>
+      <th style="width:22%">SHA-256</th>
+      <th style="width:20%">Autoridad TSA</th>
+      <th style="width:10%">Estado</th>
+      <th style="width:14%">Archivo .tsr</th>
+    </tr>
+    {% for ts in timestamps %}
+    <tr>
+      <td class="mono">{{ ts.timestamp_utc }}</td>
+      <td class="mono">{{ ts.target_type }}</td>
+      <td class="mono">{{ (ts.sha256_hash or '')[:24] }}...</td>
+      <td class="mono">{{ ts.tsa_url }}</td>
+      <td class="mono">{{ ts.status }}</td>
+      <td class="mono">{{ ts.tsr_filename }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% endif %}
 </body>
 </html>
 """
@@ -212,34 +297,96 @@ class ReportGenerator:
     def __init__(self, case_db_path: Path) -> None:
         self.case_db_path = case_db_path
 
-    def collect_data(self) -> dict[str, Any]:
+    def collect_data(self, bookmarks_only: bool = False, include_audit_trail: bool = True) -> dict[str, Any]:
         analytics = build_dynamic_case_analytics(self.case_db_path)
         sections = get_report_sections_json(self.case_db_path)
         raw_manual = get_executive_summary(self.case_db_path)
+        bookmarks = analytics.get("bookmarks") or []
+        audit_chain = verify_audit_chain(self.case_db_path) if include_audit_trail else None
 
-        if sections:
+        active_categories = analytics["active_categories"]
+        timeline = analytics["timeline"]
+
+        if bookmarks_only:
+            bookmarked_art_ids = {str(b["artifact_db_id"]) for b in bookmarks if b.get("artifact_db_id") is not None}
+            bookmarked_tl_ids = {str(b["target_id"]) for b in bookmarks if b.get("target_type") == "timeline"}
+            filtered_cats: list[dict[str, Any]] = []
+            for cat in active_categories:
+                matched_items = [it for it in cat["items"] if str(it.get("id")) in bookmarked_art_ids]
+                if matched_items:
+                    filtered_cats.append({
+                        **cat,
+                        "items": matched_items,
+                        "count": len(matched_items),
+                    })
+            active_categories = filtered_cats
+            timeline = [t for t in timeline if str(t.get("id")) in bookmarked_tl_ids or str(t.get("artifact_id")) in bookmarked_art_ids]
+
+        if sections and not bookmarks_only:
             resumen_md = sections.get("resumen_ejecutivo") or raw_manual
             hallazgos_raw = sections.get("hallazgos") or []
             conclusiones_md = sections.get("conclusiones") or ""
         else:
-            resumen_md = raw_manual or "Análisis ejecutado mediante PRAETOR DFIR sobre las evidencias registradas."
-            hallazgos_raw = [
-                {
-                    "category": c["category"],
-                    "content": f"Qué se encontró (hecho objetivo): {c['count']} registros. Ejemplo: {c['items'][0]['phrase']}\nRespaldo técnico: {', '.join(c['modules'])}.",
-                }
-                for c in analytics["active_categories"]
-            ]
-            conclusiones_md = "\n".join(
-                f"{idx}. Se acredita actividad en {c['category']} ({c['count']} registros)."
-                for idx, c in enumerate(analytics["active_categories"], start=1)
-            ) or "1. No se registraron hallazgos relevantes."
+            resumen_md = raw_manual or (
+                f"Informe curado basado exclusivamente en {len(bookmarks)} hallazgos marcados por el perito."
+                if bookmarks_only
+                else "Análisis ejecutado mediante PRAETOR DFIR sobre las evidencias registradas."
+            )
+            if bookmarks_only:
+                hallazgos_raw = [
+                    {
+                        "category": f"{b.get('category', 'Marcador')}: {b.get('title', '')}",
+                        "content": (
+                            f"Referencia: {b.get('source_ref', '')} | Fecha: {b.get('ts_madrid', 'N/D')}\n"
+                            f"Nota técnica del perito: {b.get('notes') or 'Sin nota adicional.'}"
+                        ),
+                    }
+                    for b in bookmarks
+                ]
+            else:
+                hallazgos_raw = [
+                    {
+                        "category": c["category"],
+                        "content": f"Qué se encontró (hecho objetivo): {c['count']} registros. Ejemplo: {c['items'][0]['phrase']}\nRespaldo técnico: {', '.join(c['modules'])}.",
+                    }
+                    for c in active_categories
+                ]
+            conclusiones_md = (
+                (sections.get("conclusiones") if sections else "")
+                or "\n".join(
+                    f"{idx}. Se acredita actividad en {c['category']} ({c['count']} registros)."
+                    for idx, c in enumerate(active_categories, start=1)
+                )
+                or (f"1. Se documentan {len(bookmarks)} hallazgos marcados por el perito." if bookmarks_only else "1. No se registraron hallazgos relevantes.")
+            )
 
         hallazgos = [{"category": h["category"], "html": markdown_to_html(h["content"]), "plain": strip_markdown(h["content"])} for h in hallazgos_raw]
         gen_mad, _day, gen_utc = to_madrid_time(utc_now_iso())
 
+        brand_logo_path: Path | None = None
+        brand_logo_uri = ""
+        for cand in (
+            REPO_ROOT / "frontend" / "public" / "praetor-logo.png",
+            REPO_ROOT / "frontend" / "dist" / "praetor-logo.png",
+        ):
+            if cand.is_file():
+                brand_logo_path = cand
+                try:
+                    b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
+                    brand_logo_uri = f"data:image/png;base64,{b64}"
+                    break
+                except Exception:
+                    pass
+
         return {
             **analytics,
+            "active_categories": active_categories,
+            "timeline": timeline,
+            "bookmarks_only": bookmarks_only,
+            "include_audit_trail": include_audit_trail,
+            "audit_chain": audit_chain,
+            "brand_logo_uri": brand_logo_uri,
+            "brand_logo_path": str(brand_logo_path) if brand_logo_path else "",
             "resumen_html": markdown_to_html(resumen_md),
             "resumen_plain": strip_markdown(resumen_md),
             "hallazgos": hallazgos,
@@ -250,8 +397,14 @@ class ReportGenerator:
             "generated_utc": gen_utc,
         }
 
-    def export_pdf(self, output_path: Path, actor: str = "perito") -> Path:
-        data = self.collect_data()
+    def export_pdf(
+        self,
+        output_path: Path,
+        actor: str = "perito",
+        bookmarks_only: bool = False,
+        include_audit_trail: bool = True,
+    ) -> Path:
+        data = self.collect_data(bookmarks_only=bookmarks_only, include_audit_trail=include_audit_trail)
         html = Template(HTML_8_BLOCKS_TEMPLATE).render(**data)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -265,14 +418,32 @@ class ReportGenerator:
             with output_path.open("wb") as f:
                 pisa.CreatePDF(html, dest=f)
 
-        log_audit_event(self.case_db_path, actor, "report_exported_pdf", "report_generator", details={"path": str(output_path)})
+        log_audit_event(
+            self.case_db_path,
+            actor,
+            "report_exported_pdf",
+            "report_generator",
+            details={"path": str(output_path), "bookmarks_only": bookmarks_only, "include_audit_trail": include_audit_trail},
+        )
         return output_path
 
-    def export_docx(self, output_path: Path, actor: str = "perito") -> Path:
-        data = self.collect_data()
+    def export_docx(
+        self,
+        output_path: Path,
+        actor: str = "perito",
+        bookmarks_only: bool = False,
+        include_audit_trail: bool = True,
+    ) -> Path:
+        data = self.collect_data(bookmarks_only=bookmarks_only, include_audit_trail=include_audit_trail)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         doc = Document()
+        if data.get("brand_logo_path") and Path(data["brand_logo_path"]).is_file():
+            try:
+                doc.add_picture(data["brand_logo_path"], width=Inches(2.3))
+            except Exception:
+                pass
+
         title = doc.add_heading("PRAETOR DFIR — Informe Pericial (UNE 71506)", level=0)
         for run in title.runs:
             run.font.color.rgb = RGBColor(11, 61, 186)
@@ -293,8 +464,13 @@ class ReportGenerator:
             for c in data["active_categories"]:
                 doc.add_paragraph(f"• {c['category']}: {c['count']} registros ({', '.join(c['modules'])})")
 
-        if data["used_modules"]:
+        if data["used_modules"] or bookmarks_only:
             doc.add_heading("4. Metodología y Herramientas Utilizadas", level=1)
+            if bookmarks_only:
+                doc.add_paragraph(
+                    f"Criterio de selección pericial: Este informe presenta exclusivamente la selección curada "
+                    f"de hallazgos marcados por el perito ({len(data['bookmarks'])} marcadores)."
+                )
             for m in data["used_modules"]:
                 doc.add_paragraph(f"• {m['name']}: {m['description']}")
 
@@ -309,6 +485,16 @@ class ReportGenerator:
                 doc.add_heading(h["category"], level=2)
                 doc.add_paragraph(h["plain"])
 
+        if data.get("bookmarks"):
+            doc.add_heading(f"6B. Hallazgos Marcados por el Perito ({len(data['bookmarks'])})", level=1)
+            for b in data["bookmarks"]:
+                sha_note = f" | SHA256: {b['hash_sha256']}" if b.get("hash_sha256") else ""
+                doc.add_paragraph(
+                    f"[{b.get('category', 'Marcador')}] {b.get('title', '')} ({b.get('ts_madrid', 'N/D')} / {b.get('ts_utc', 'N/D')})\n"
+                    f"Referencia: {b.get('source_ref', '')}{sha_note}\n"
+                    f"Nota técnica del perito: {b.get('notes') or 'Sin nota técnica adicional.'}"
+                )
+
         doc.add_heading("7. Conclusiones Forenses", level=1)
         doc.add_paragraph(data["conclusiones_plain"])
 
@@ -320,6 +506,36 @@ class ReportGenerator:
                     p = doc.add_paragraph(f"{it['ts_madrid']} | {it['module']} | {it['summary']}")
                     p.runs[0].font.size = Pt(8)
 
+        if include_audit_trail and data.get("audit_chain"):
+            ch = data["audit_chain"]
+            doc.add_heading("9. Anexo: Registro de Auditoría y Trazabilidad (UNE 71505 / 71506)", level=1)
+            status_txt = "VERIFICADA (Íntegra)" if ch["valid"] else f"ALERTA DE INTEGRIDAD (entrada #{ch['broken_at_id']})"
+            doc.add_paragraph(
+                f"Estado de cadena SHA-256: {status_txt} | Registros verificados: {ch['verified_entries']}/{ch['total_entries']}\n"
+                f"Último hash (SHA-256): {ch['last_hash']}"
+            )
+            for al in (data.get("audit_logs") or [])[-100:]:
+                p = doc.add_paragraph(
+                    f"{al.get('timestamp_utc', '')} | {al.get('action', '')} | {al.get('module', '')} | "
+                    f"{str(al.get('details_json', ''))[:120]} | hash:{str(al.get('entry_hash', ''))[:16]}"
+                )
+                p.runs[0].font.size = Pt(8)
+            if data.get("timestamps"):
+                doc.add_heading(f"Sellos de Tiempo Cualificados / RFC 3161 ({len(data['timestamps'])})", level=2)
+                for ts in data["timestamps"]:
+                    tp = doc.add_paragraph(
+                        f"{ts.get('timestamp_utc', '')} | {ts.get('target_type', '')} | "
+                        f"SHA256:{ts.get('sha256_hash', '')} | TSA:{ts.get('tsa_url', '')} | "
+                        f"estado:{ts.get('status', '')} | archivo:{ts.get('tsr_filename', '')}"
+                    )
+                    tp.runs[0].font.size = Pt(8)
+
         doc.save(str(output_path))
-        log_audit_event(self.case_db_path, actor, "report_exported_docx", "report_generator", details={"path": str(output_path)})
+        log_audit_event(
+            self.case_db_path,
+            actor,
+            "report_exported_docx",
+            "report_generator",
+            details={"path": str(output_path), "bookmarks_only": bookmarks_only, "include_audit_trail": include_audit_trail},
+        )
         return output_path

@@ -102,9 +102,9 @@ class BulkExtractorPlugin(ForensicPlugin):
     download_url = ""
     github_repo = "simsong/bulk_extractor"
     install_method = "github"
-    asset_pattern = r"bulk_extractor.*win.*\.(zip|exe)$"
+    asset_pattern = r"bulk_extractor(?:64|.*win.*)\.exe$|bulk_extractor.*win.*\.zip$"
     asset_patterns = {
-        "windows": r"bulk_extractor.*win.*\.(zip|exe)$",
+        "windows": r"bulk_extractor(?:64|.*win.*)\.exe$|bulk_extractor.*win.*\.zip$",
         "linux": r"bulk_extractor.*\.(tar\.gz|zip)$",
         "macos": r"bulk_extractor.*\.(dmg|tar\.gz|zip)$",
         "any": r"bulk_extractor.*\.(zip|tar\.gz)$",

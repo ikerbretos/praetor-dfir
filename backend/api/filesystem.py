@@ -9,9 +9,21 @@ import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
+from pydantic import BaseModel
 
+from backend.core.audit import log_audit_event
 from backend.core.case_manager import CaseManager
 from backend.core.database import get_case_db
+from backend.core.forensic_image import (
+    IMAGE_EXTS,
+    ForensicImageSession,
+    get_bitlocker_keys_for_evidence,
+    inspect_image_partitions,
+    list_vss_snapshots,
+    set_bitlocker_key,
+    verify_bitlocker_unlock,
+)
 
 router = APIRouter(prefix="/api/cases/{case_id}/filesystem", tags=["filesystem"])
 case_manager = CaseManager()
@@ -64,11 +76,132 @@ def _iso_from_ts(ts: float | None) -> str:
         return ""
 
 
+def _build_file_entry(file_path: Path, virtual_path: str) -> dict[str, Any]:
+    st = file_path.stat()
+    return {
+        "name": file_path.name,
+        "path": virtual_path,
+        "type": "file",
+        "size": int(st.st_size),
+        "extension": file_path.suffix.lower(),
+        "modified_utc": _iso_from_ts(st.st_mtime),
+        "accessed_utc": _iso_from_ts(st.st_atime),
+        "created_utc": _iso_from_ts(st.st_ctime),
+    }
+
+
+def _hex_response_from_bytes(
+    ev_id: str,
+    virtual_path: str,
+    name: str,
+    total_size: int,
+    offset: int,
+    chunk: bytes,
+    sha256_hex: str,
+    sha256_scope: str,
+    modified_utc: str,
+) -> dict[str, Any]:
+    hex_lines: list[dict[str, str]] = []
+    for i in range(0, len(chunk), 16):
+        row = chunk[i : i + 16]
+        hex_part = " ".join(f"{b:02X}" for b in row)
+        ascii_part = "".join(chr(b) if 32 <= b <= 126 else "." for b in row)
+        hex_lines.append({
+            "offset": f"{offset + i:08X}",
+            "hex": hex_part,
+            "ascii": ascii_part,
+        })
+
+    strings_found = [m.group(0).decode("ascii", errors="replace") for m in _STRINGS_RE.finditer(chunk)][:250]
+
+    return {
+        "evidence_id": ev_id,
+        "path": virtual_path,
+        "name": name,
+        "total_size": total_size,
+        "offset": offset,
+        "length": len(chunk),
+        "sha256": sha256_hex,
+        "sha256_scope": sha256_scope,
+        "modified_utc": modified_utc,
+        "hex_lines": hex_lines,
+        "strings": strings_found,
+    }
+
+
+class BitlockerUnlockRequest(BaseModel):
+    evidence_id: str
+    partition_index: int = 0
+    recovery_key: str
+    actor: str = "perito"
+
+
+@router.get("/partitions")
+def get_filesystem_partitions(case_id: str, evidence_id: str = Query("")) -> dict[str, Any]:
+    _case, db_path = _get_case_and_db(case_id)
+    ev_id, _root_dir, src_path = _resolve_evidence_root(db_path, evidence_id)
+    is_img = bool(src_path and src_path.is_file() and src_path.suffix.lower() in IMAGE_EXTS)
+    if not is_img or src_path is None:
+        return {"evidence_id": ev_id, "is_image": False, "partitions": []}
+    keys = get_bitlocker_keys_for_evidence(case_id, ev_id)
+    try:
+        parts = inspect_image_partitions(src_path, recovery_keys=keys)
+    except Exception:
+        parts = []
+    return {"evidence_id": ev_id, "is_image": True, "partitions": parts}
+
+
+@router.post("/unlock")
+def unlock_bitlocker_partition(case_id: str, payload: BitlockerUnlockRequest) -> dict[str, Any]:
+    _case, db_path = _get_case_and_db(case_id)
+    ev_id, _root_dir, src_path = _resolve_evidence_root(db_path, payload.evidence_id)
+    if not src_path or not src_path.is_file():
+        raise HTTPException(status_code=404, detail="Imagen forense no encontrada para desbloquear")
+    try:
+        verify_bitlocker_unlock(src_path, payload.partition_index, payload.recovery_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error al desbloquear volumen BitLocker: {exc}") from exc
+
+    # Guardar clave únicamente en RAM (nunca en SQLite/disco ni en audit_log)
+    set_bitlocker_key(case_id, ev_id, payload.partition_index, payload.recovery_key)
+    log_audit_event(
+        case_db_path=db_path,
+        actor=payload.actor,
+        action="bitlocker_unlock",
+        module="filesystem",
+        details={
+            "evidence_id": ev_id,
+            "partition_index": payload.partition_index,
+            "unlocked": True,
+        },
+    )
+    return {"status": "unlocked", "unlocked": True, "partition_index": payload.partition_index}
+
+
+@router.get("/vss")
+def get_vss_snapshots(
+    case_id: str,
+    evidence_id: str = Query(""),
+    partition_index: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    _case, db_path = _get_case_and_db(case_id)
+    ev_id, _root_dir, src_path = _resolve_evidence_root(db_path, evidence_id)
+    if not src_path or not src_path.is_file() or src_path.suffix.lower() not in IMAGE_EXTS:
+        return {"evidence_id": ev_id, "partition_index": partition_index, "snapshots": []}
+    keys = get_bitlocker_keys_for_evidence(case_id, ev_id)
+    snaps = list_vss_snapshots(src_path, partition_index=partition_index, recovery_keys=keys)
+    return {"evidence_id": ev_id, "partition_index": partition_index, "snapshots": snaps}
+
+
 @router.get("/tree")
 def get_filesystem_tree(
     case_id: str,
     evidence_id: str = Query(""),
     path: str = Query("/"),
+    partition_index: int | None = Query(None),
+    vss_index: int | None = Query(None),
 ) -> dict[str, Any]:
     _case, db_path = _get_case_and_db(case_id)
     ev_id, root_dir, src_path = _resolve_evidence_root(db_path, evidence_id)
@@ -103,62 +236,58 @@ def get_filesystem_tree(
                 })
             except Exception:
                 continue
-    elif src_path and src_path.is_file():
-        # Navegación directa vía pytsk3/pyewf sobre imagen .E01/.raw
-        source_mode = "tsk_image"
-        from backend.modules.evidence_tsk import E01_EXTS, _import_forensic_libs, _open_ewf_img_info, _open_filesystems
-
-        is_e01 = src_path.suffix.lower() in E01_EXTS
-        ewf_handle = None
-        img_info = None
+    elif src_path and src_path.is_file() and src_path.suffix.lower() in IMAGE_EXTS:
         try:
-            pytsk3, pyewf = _import_forensic_libs(require_pyewf=is_e01)
-            if is_e01:
-                img_info, ewf_handle = _open_ewf_img_info(pytsk3, pyewf, src_path)
-            else:
-                img_info = pytsk3.Img_Info(str(src_path))
-            fs_handles = _open_filesystems(pytsk3, img_info)
-            dir_type = getattr(pytsk3, "TSK_FS_META_TYPE_DIR", 2)
-            tsk_path = f"/{rel}" if rel else "/"
-            for _off, fs_info in fs_handles:
-                try:
-                    directory = fs_info.open_dir(path=tsk_path)
-                except Exception:
-                    continue
-                for entry in directory:
-                    raw_name = getattr(getattr(entry, "info", None), "name", None)
-                    nb = getattr(raw_name, "name", b"")
-                    name_str = nb.decode("utf-8", errors="replace") if isinstance(nb, (bytes, bytearray)) else str(nb)
-                    if not name_str or name_str in (".", "..", "$OrphanFiles"):
-                        continue
-                    meta = getattr(entry.info, "meta", None)
-                    if meta is None:
-                        continue
-                    is_dir = getattr(meta, "type", None) == dir_type
-                    child_rel = f"/{rel}/{name_str}" if rel else f"/{name_str}"
+            keys = get_bitlocker_keys_for_evidence(case_id, ev_id)
+            with ForensicImageSession(
+                src_path,
+                partition_index=partition_index,
+                vss_index=vss_index,
+                recovery_keys=keys,
+            ) as session:
+                source_mode = f"{session.engine_name}_vss" if vss_index is not None else f"{session.engine_name}_image"
+                for ent in session.list_dir(rel):
                     entries.append({
-                        "name": name_str,
-                        "path": child_rel,
-                        "type": "dir" if is_dir else "file",
-                        "size": 0 if is_dir else int(getattr(meta, "size", 0) or 0),
-                        "extension": "" if is_dir else Path(name_str).suffix.lower(),
-                        "modified_utc": _iso_from_ts(getattr(meta, "mtime", None)),
-                        "accessed_utc": _iso_from_ts(getattr(meta, "atime", None)),
-                        "created_utc": _iso_from_ts(getattr(meta, "crtime", None)),
+                        "name": ent.name,
+                        "path": ent.path,
+                        "type": "dir" if ent.is_dir else "file",
+                        "size": ent.size,
+                        "extension": "" if ent.is_dir else Path(ent.name).suffix.lower(),
+                        "modified_utc": ent.modified_utc,
+                        "accessed_utc": ent.accessed_utc,
+                        "created_utc": ent.created_utc,
                     })
-                break
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Error leyendo imagen forense: {exc}") from exc
-        finally:
-            try:
-                if img_info and hasattr(img_info, "close"):
-                    img_info.close()
-                if ewf_handle and hasattr(ewf_handle, "close"):
-                    ewf_handle.close()
-            except Exception:
-                pass
+    elif src_path and src_path.is_file():
+        # Evidencia individual (.eml, .pst, .ost, .msg, .evtx, etc.)
+        source_mode = "single_file"
+        attach_root = db_path.parent / "artifacts"
+        if not rel:
+            entries.append(_build_file_entry(src_path, f"/{src_path.name}"))
+            email_att_dir = attach_root / "email_attachments"
+            if email_att_dir.is_dir() and any(email_att_dir.iterdir()):
+                entries.append({
+                    "name": "email_attachments",
+                    "path": "/email_attachments",
+                    "type": "dir",
+                    "size": 0,
+                    "extension": "",
+                    "modified_utc": _iso_from_ts(email_att_dir.stat().st_mtime),
+                    "accessed_utc": "",
+                    "created_utc": "",
+                })
+        elif rel == "email_attachments" and (attach_root / "email_attachments").is_dir():
+            att_dir = attach_root / "email_attachments"
+            for child in sorted(att_dir.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_file():
+                    entries.append(_build_file_entry(child, f"/email_attachments/{child.name}"))
+        else:
+            raise HTTPException(status_code=404, detail="Directorio no encontrado")
     else:
-        raise HTTPException(status_code=404, detail="No hay carpeta extraída ni imagen accesible para esta evidencia")
+        raise HTTPException(status_code=404, detail="No hay carpeta extraída, imagen ni archivo accesible para esta evidencia")
 
     return {
         "evidence_id": ev_id,
@@ -175,21 +304,68 @@ def get_filesystem_hex(
     path: str = Query(...),
     offset: int = Query(0, ge=0),
     length: int = Query(4096, ge=256, le=16384),
+    partition_index: int | None = Query(None),
+    vss_index: int | None = Query(None),
 ) -> dict[str, Any]:
     _case, db_path = _get_case_and_db(case_id)
-    ev_id, root_dir, _src_path = _resolve_evidence_root(db_path, evidence_id)
-    if root_dir is None:
-        raise HTTPException(status_code=404, detail="Archivo no disponible en almacenamiento extraído")
-
+    ev_id, root_dir, src_path = _resolve_evidence_root(db_path, evidence_id)
     rel = _safe_rel_path(path)
-    target = root_dir / rel
-    try:
-        target.resolve().relative_to(root_dir.resolve())
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Ruta inválida") from exc
-    if not target.is_file():
-        raise HTTPException(status_code=404, detail="Archivo no encontrado")
 
+    if root_dir is not None:
+        target = root_dir / rel
+        try:
+            target.resolve().relative_to(root_dir.resolve())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Ruta inválida") from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Archivo no encontrado")
+        return _read_local_file_hex(ev_id, f"/{rel}", target, offset, length)
+
+    if src_path and src_path.is_file() and src_path.suffix.lower() in IMAGE_EXTS:
+        try:
+            keys = get_bitlocker_keys_for_evidence(case_id, ev_id)
+            with ForensicImageSession(
+                src_path,
+                partition_index=partition_index,
+                vss_index=vss_index,
+                recovery_keys=keys,
+            ) as session:
+                chunk, total_size, mtime_iso = session.read_file_bytes(rel, offset=offset, length=length)
+                sha_hex, scope = session.read_file_sha256(rel, chunk, total_size)
+                return _hex_response_from_bytes(
+                    ev_id=ev_id,
+                    virtual_path=f"/{rel}",
+                    name=PurePosixPath(rel).name,
+                    total_size=total_size,
+                    offset=offset,
+                    chunk=chunk,
+                    sha256_hex=sha_hex,
+                    sha256_scope=scope,
+                    modified_utc=mtime_iso,
+                )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Error leyendo archivo de imagen: {exc}") from exc
+
+    if src_path and src_path.is_file():
+        if rel == src_path.name:
+            return _read_local_file_hex(ev_id, f"/{src_path.name}", src_path, offset, length)
+        if rel.startswith("email_attachments/"):
+            att_root = (db_path.parent / "artifacts" / "email_attachments").resolve()
+            candidate = (db_path.parent / "artifacts" / rel).resolve()
+            try:
+                candidate.relative_to(att_root)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Ruta inválida") from exc
+            if candidate.is_file():
+                return _read_local_file_hex(ev_id, f"/{rel}", candidate, offset, length)
+        raise HTTPException(status_code=404, detail="Archivo no encontrado en evidencia individual")
+
+    raise HTTPException(status_code=404, detail="Archivo no disponible")
+
+
+def _read_local_file_hex(ev_id: str, virtual_path: str, target: Path, offset: int, length: int) -> dict[str, Any]:
     st = target.stat()
     total_size = int(st.st_size)
 
@@ -197,7 +373,6 @@ def get_filesystem_hex(
         f.seek(offset)
         chunk = f.read(length)
 
-    # SHA-256 bajo demanda (streaming hasta 100 MB; para archivos >100 MB, hash del bloque)
     h = hashlib.sha256()
     if total_size <= 100 * 1024 * 1024:
         with target.open("rb") as f:
@@ -208,29 +383,61 @@ def get_filesystem_hex(
         h.update(chunk)
         sha256_scope = "chunk"
 
-    hex_lines: list[dict[str, str]] = []
-    for i in range(0, len(chunk), 16):
-        row = chunk[i : i + 16]
-        hex_part = " ".join(f"{b:02X}" for b in row)
-        ascii_part = "".join(chr(b) if 32 <= b <= 126 else "." for b in row)
-        hex_lines.append({
-            "offset": f"{offset + i:08X}",
-            "hex": hex_part,
-            "ascii": ascii_part,
-        })
+    return _hex_response_from_bytes(
+        ev_id=ev_id,
+        virtual_path=virtual_path,
+        name=target.name,
+        total_size=total_size,
+        offset=offset,
+        chunk=chunk,
+        sha256_hex=h.hexdigest(),
+        sha256_scope=sha256_scope,
+        modified_utc=_iso_from_ts(st.st_mtime),
+    )
 
-    strings_found = [m.group(0).decode("ascii", errors="replace") for m in _STRINGS_RE.finditer(chunk)][:250]
 
-    return {
-        "evidence_id": ev_id,
-        "path": f"/{rel}",
-        "name": target.name,
-        "total_size": total_size,
-        "offset": offset,
-        "length": len(chunk),
-        "sha256": h.hexdigest(),
-        "sha256_scope": sha256_scope,
-        "modified_utc": _iso_from_ts(st.st_mtime),
-        "hex_lines": hex_lines,
-        "strings": strings_found,
-    }
+@router.get("/download")
+def download_filesystem_file(
+    case_id: str,
+    evidence_id: str = Query(""),
+    path: str = Query(...),
+    partition_index: int | None = Query(None),
+    vss_index: int | None = Query(None),
+) -> Response:
+    """Extrae y descarga un archivo en modo solo lectura desde imagen, VSS o carpeta."""
+    _case, db_path = _get_case_and_db(case_id)
+    ev_id, root_dir, src_path = _resolve_evidence_root(db_path, evidence_id)
+    rel = _safe_rel_path(path)
+    fname = PurePosixPath(rel).name or "archivo.bin"
+
+    if root_dir is not None:
+        target = root_dir / rel
+        try:
+            target.resolve().relative_to(root_dir.resolve())
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Ruta inválida") from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Archivo no encontrado")
+        data = target.read_bytes()
+    elif src_path and src_path.is_file() and src_path.suffix.lower() in IMAGE_EXTS:
+        keys = get_bitlocker_keys_for_evidence(case_id, ev_id)
+        try:
+            with ForensicImageSession(
+                src_path,
+                partition_index=partition_index,
+                vss_index=vss_index,
+                recovery_keys=keys,
+            ) as session:
+                data, _, _ = session.read_file_bytes(rel, offset=0, length=None)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    elif src_path and src_path.is_file() and rel == src_path.name:
+        data = src_path.read_bytes()
+    else:
+        raise HTTPException(status_code=404, detail="Archivo no disponible")
+
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )

@@ -233,6 +233,7 @@ def test_autodetect_reads_version_from_local_binary(tmp_path: Path, monkeypatch:
     fake_bin.write_bytes(b"FAKE")
 
     monkeypatch.setattr(tool_installer, "TOOLS_DIR", tools_dir)
+    monkeypatch.setattr(tool_installer.settings, "tools_dir", tools_dir)
     isolated_reg = PluginRegistry(global_db_path=tmp_path / "reg.db")
     register_builtin_plugins(isolated_reg)
     monkeypatch.setattr(tool_installer, "plugin_registry", isolated_reg)
@@ -257,10 +258,10 @@ def test_modules_endpoints_and_system_update_check(tmp_path: Path, monkeypatch: 
             return {
                 "ok": True,
                 "repo": repo,
-                "tag_name": "v0.9.0",
-                "version": "0.9.0",
+                "tag_name": "v2.0.0",
+                "version": "2.0.0",
                 "published_at": "2026-12-08T12:00:00Z",
-                "html_url": "https://github.com/ikerbretos/praetor-dfir/releases/tag/v0.9.0",
+                "html_url": "https://github.com/ikerbretos/praetor-dfir/releases/tag/v2.0.0",
                 "body": "Release de prueba",
                 "assets": [],
                 "error": "",
@@ -292,7 +293,7 @@ def test_modules_endpoints_and_system_update_check(tmp_path: Path, monkeypatch: 
         assert sys_resp.status_code == 200
         sys_data = sys_resp.json()
         assert sys_data["current_version"] == settings.app_version
-        assert sys_data["latest_version"] == "0.9.0"
+        assert sys_data["latest_version"] == "2.0.0"
         assert sys_data["update_available"] is True
 
     # 404 para módulo inexistente

@@ -80,7 +80,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     module TEXT NOT NULL DEFAULT 'system',
     command TEXT DEFAULT '',
     details_json TEXT DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'ok'
+    status TEXT NOT NULL DEFAULT 'ok',
+    prev_hash TEXT DEFAULT '',
+    entry_hash TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -134,12 +136,36 @@ CREATE TRIGGER IF NOT EXISTS artifacts_ai AFTER INSERT ON artifacts BEGIN
     VALUES (new.id, new.artifact_type, new.source_module, new.path, new.name, new.user, new.host, new.summary);
 END;
 
+CREATE TRIGGER IF NOT EXISTS artifacts_ad AFTER DELETE ON artifacts BEGIN
+    INSERT INTO artifacts_fts(artifacts_fts, rowid, artifact_type, source_module, path, name, user, host, summary)
+    VALUES ('delete', old.id, old.artifact_type, old.source_module, old.path, old.name, old.user, old.host, old.summary);
+END;
+
+CREATE TRIGGER IF NOT EXISTS artifacts_au AFTER UPDATE ON artifacts BEGIN
+    INSERT INTO artifacts_fts(artifacts_fts, rowid, artifact_type, source_module, path, name, user, host, summary)
+    VALUES ('delete', old.id, old.artifact_type, old.source_module, old.path, old.name, old.user, old.host, old.summary);
+    INSERT INTO artifacts_fts(rowid, artifact_type, source_module, path, name, user, host, summary)
+    VALUES (new.id, new.artifact_type, new.source_module, new.path, new.name, new.user, new.host, new.summary);
+END;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS timeline_fts USING fts5(
     source, event_type, description,
     content='timeline_events', content_rowid='id'
 );
 
 CREATE TRIGGER IF NOT EXISTS timeline_ai AFTER INSERT ON timeline_events BEGIN
+    INSERT INTO timeline_fts(rowid, source, event_type, description)
+    VALUES (new.id, new.source, new.event_type, new.description);
+END;
+
+CREATE TRIGGER IF NOT EXISTS timeline_ad AFTER DELETE ON timeline_events BEGIN
+    INSERT INTO timeline_fts(timeline_fts, rowid, source, event_type, description)
+    VALUES ('delete', old.id, old.source, old.event_type, old.description);
+END;
+
+CREATE TRIGGER IF NOT EXISTS timeline_au AFTER UPDATE ON timeline_events BEGIN
+    INSERT INTO timeline_fts(timeline_fts, rowid, source, event_type, description)
+    VALUES ('delete', old.id, old.source, old.event_type, old.description);
     INSERT INTO timeline_fts(rowid, source, event_type, description)
     VALUES (new.id, new.source, new.event_type, new.description);
 END;
@@ -182,6 +208,17 @@ CREATE TABLE IF NOT EXISTS module_runs (
     records_ingested INTEGER NOT NULL DEFAULT 0,
     error_message TEXT DEFAULT '',
     FOREIGN KEY (evidence_id) REFERENCES evidences(evidence_id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS timestamps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    tsa_url TEXT NOT NULL,
+    tsr_path TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'granted'
 );
 """
 
@@ -251,6 +288,81 @@ def ensure_case_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_timestamp ON artifacts(timestamp_utc DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_user ON artifacts(user)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_artifacts_severity ON artifacts(severity)")
+
+    # Migración segura de audit_log (prev_hash, entry_hash) y tabla timestamps
+    audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)").fetchall()}
+    if audit_cols:
+        if "prev_hash" not in audit_cols:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN prev_hash TEXT DEFAULT ''")
+        if "entry_hash" not in audit_cols:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN entry_hash TEXT DEFAULT ''")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS timestamps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_type TEXT NOT NULL,
+            target_name TEXT NOT NULL,
+            sha256_hash TEXT NOT NULL,
+            tsa_url TEXT NOT NULL,
+            tsr_path TEXT NOT NULL,
+            timestamp_utc TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'granted'
+        )
+        """
+    )
+
+    # Triggers FTS5 completos (DELETE / UPDATE) en casos existentes
+    conn.executescript(
+        """
+        CREATE TRIGGER IF NOT EXISTS artifacts_ad AFTER DELETE ON artifacts BEGIN
+            INSERT INTO artifacts_fts(artifacts_fts, rowid, artifact_type, source_module, path, name, user, host, summary)
+            VALUES ('delete', old.id, old.artifact_type, old.source_module, old.path, old.name, old.user, old.host, old.summary);
+        END;
+        CREATE TRIGGER IF NOT EXISTS artifacts_au AFTER UPDATE ON artifacts BEGIN
+            INSERT INTO artifacts_fts(artifacts_fts, rowid, artifact_type, source_module, path, name, user, host, summary)
+            VALUES ('delete', old.id, old.artifact_type, old.source_module, old.path, old.name, old.user, old.host, old.summary);
+            INSERT INTO artifacts_fts(rowid, artifact_type, source_module, path, name, user, host, summary)
+            VALUES (new.id, new.artifact_type, new.source_module, new.path, new.name, new.user, new.host, new.summary);
+        END;
+        CREATE TRIGGER IF NOT EXISTS timeline_ad AFTER DELETE ON timeline_events BEGIN
+            INSERT INTO timeline_fts(timeline_fts, rowid, source, event_type, description)
+            VALUES ('delete', old.id, old.source, old.event_type, old.description);
+        END;
+        CREATE TRIGGER IF NOT EXISTS timeline_au AFTER UPDATE ON timeline_events BEGIN
+            INSERT INTO timeline_fts(timeline_fts, rowid, source, event_type, description)
+            VALUES ('delete', old.id, old.source, old.event_type, old.description);
+            INSERT INTO timeline_fts(rowid, source, event_type, description)
+            VALUES (new.id, new.source, new.event_type, new.description);
+        END;
+        """
+    )
+
+    # Reconstrucción automática si se detecta desincronización FTS5 (docsize vs tabla principal)
+    try:
+        art_cnt = conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+        art_docsize = conn.execute("SELECT COUNT(*) FROM artifacts_fts_docsize").fetchone()[0]
+        if art_cnt != art_docsize:
+            conn.execute("INSERT INTO artifacts_fts(artifacts_fts) VALUES('rebuild')")
+    except sqlite3.Error:
+        pass
+    try:
+        tl_cnt = conn.execute("SELECT COUNT(*) FROM timeline_events").fetchone()[0]
+        tl_docsize = conn.execute("SELECT COUNT(*) FROM timeline_fts_docsize").fetchone()[0]
+        if tl_cnt != tl_docsize:
+            conn.execute("INSERT INTO timeline_fts(timeline_fts) VALUES('rebuild')")
+    except sqlite3.Error:
+        pass
+
+
+def rebuild_fts_indexes(case_db_path: Path) -> dict[str, int]:
+    """Reconstruye explícitamente los índices FTS5 de artefactos y línea de tiempo."""
+    with get_case_db(case_db_path) as conn:
+        conn.execute("INSERT INTO artifacts_fts(artifacts_fts) VALUES('rebuild')")
+        conn.execute("INSERT INTO timeline_fts(timeline_fts) VALUES('rebuild')")
+        art_cnt = int(conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0])
+        tl_cnt = int(conn.execute("SELECT COUNT(*) FROM timeline_events").fetchone()[0])
+    return {"artifacts_indexed": art_cnt, "timeline_indexed": tl_cnt}
 
 
 def init_case_db(case_db_path: Path) -> None:

@@ -94,33 +94,30 @@ def test_tools_status_endpoint() -> None:
     assert all(t["module_id"] != "kape" for t in data["tools"])
 
 
-def test_tsk_evidence_fails_explicitly_when_pytsk3_or_pyewf_missing(tmp_path: Path) -> None:
+def test_tsk_evidence_fails_explicitly_when_image_corrupt_without_pytsk3_prompt(tmp_path: Path) -> None:
     from unittest.mock import patch
-    import json
     from backend.core.case_manager import CaseManager
     from backend.core.database import get_case_db
     from backend.modules.evidence_tsk import EvidenceTSKPlugin
 
     cm = CaseManager(cases_dir=tmp_path / "cases", global_db_path=tmp_path / "global.db")
-    case = cm.create_case("TSK Missing Libs", "Test", "Perito")
+    case = cm.create_case("TSK Corrupt Image", "Test", "Perito")
     case_db = Path(case["db_path"])
-    fake_e01 = tmp_path / "tracy-home-2012-07-16-final.E01"
-    fake_e01.write_bytes(b"EVF")
-    ev_id = cm.register_evidence(case["case_id"], fake_e01.name, str(fake_e01), "disk_image", actor="Perito")["evidence_id"]
+    fake_raw = tmp_path / "corrupt_disk.dd"
+    fake_raw.write_bytes(b"\x00" * 512)
+    ev_id = cm.register_evidence(case["case_id"], fake_raw.name, str(fake_raw), "disk_image", actor="Perito")["evidence_id"]
 
-    def fake_import(name: str):
-        raise ImportError(f"No module named '{name}'")
-
-    with patch("backend.modules.evidence_tsk.importlib.import_module", side_effect=fake_import):
+    with patch("backend.core.forensic_image.find_tsk_binary", return_value=None):
         res = EvidenceTSKPlugin().run(
             case_db_path=case_db,
-            evidence_path=fake_e01,
+            evidence_path=fake_raw,
             output_dir=tmp_path / "out",
             evidence_id=ev_id,
         )
 
     assert res.success is False
-    assert "pytsk3" in res.error_message and "pyewf" in res.error_message
+    assert "pytsk3" not in res.error_message.lower()
+    assert "pyewf" not in res.error_message.lower()
     with get_case_db(case_db) as conn:
         row = conn.execute(
             "SELECT status, details_json, command FROM audit_log WHERE module = 'tsk_evidence' ORDER BY id DESC LIMIT 1"
@@ -130,7 +127,6 @@ def test_tsk_evidence_fails_explicitly_when_pytsk3_or_pyewf_missing(tmp_path: Pa
 
 
 def test_tsk_evidence_fallback_to_fs_info_offset_zero_on_volume_info_failure(tmp_path: Path) -> None:
-    from types import SimpleNamespace
     from unittest.mock import patch
     from backend.core.case_manager import CaseManager
     from backend.core.database import get_case_db
@@ -143,84 +139,22 @@ def test_tsk_evidence_fallback_to_fs_info_offset_zero_on_volume_info_failure(tmp
     fake_e01.write_bytes(b"EVF")
     ev_id = cm.register_evidence(case["case_id"], fake_e01.name, str(fake_e01), "disk_image", actor="Perito")["evidence_id"]
 
-    class FakeEntry:
-        def __init__(self, name: str, m_type: int, content: bytes = b""):
-            self._content = content
-            self.info = SimpleNamespace(
-                name=SimpleNamespace(name=name.encode("utf-8")),
-                meta=SimpleNamespace(type=m_type, size=len(content), mtime=1700000000),
-            )
+    class FakeSession:
+        def __init__(self, _path: Path) -> None:
+            self.engine_name = "dissect"
+            self.fs_labels = ["ext4"]
 
-        def read_random(self, offset: int, size: int) -> bytes:
-            return self._content[offset : offset + size]
+        def __enter__(self):
+            return self
 
-    class FakeFSInfo:
-        info = SimpleNamespace(ftype=0x1000)
+        def __exit__(self, *_args):
+            return None
 
-        def open_dir(self, path: str = "/"):
-            if path == "/":
-                return [FakeEntry("home", 2), FakeEntry("var", 2)]
-            if path == "/home":
-                return [FakeEntry("tracy", 2)]
-            if path == "/home/tracy":
-                return [FakeEntry(".bash_history", 1, b"sudo ls -la\ncat /etc/passwd\n")]
-            if path == "/var":
-                return [FakeEntry("log", 2)]
-            if path == "/var/log":
-                return [FakeEntry("auth.log", 1, b"Accepted password for tracy\n")]
-            return []
+        def iter_files_recursive(self, **_kwargs):
+            yield ("/home/tracy/.bash_history", ".bash_history", 28, "2023-11-14T22:13:20+00:00", 1700000000.0, "ext4", 0, lambda: b"sudo ls -la\ncat /etc/passwd\n")
+            yield ("/var/log/auth.log", "auth.log", 28, "2023-11-14T22:13:20+00:00", 1700000000.0, "ext4", 0, lambda: b"Accepted password for tracy\n")
 
-    fs_calls: list[int] = []
-
-    class FakePytsk3:
-        TSK_IMG_TYPE_EXTERNAL = 0
-        TSK_VS_PART_FLAG_ALLOC = 1
-        TSK_FS_META_TYPE_REG = 1
-        TSK_FS_META_TYPE_DIR = 2
-        TSK_FS_TYPE_EXT4 = 0x1000
-
-        class Img_Info:
-            def __init__(self, *args, **kwargs):
-                pass
-
-        @staticmethod
-        def Volume_Info(_img):
-            raise RuntimeError("Cannot determine partition type")
-
-        @staticmethod
-        def FS_Info(_img, offset: int = 0):
-            fs_calls.append(offset)
-            return FakeFSInfo()
-
-    class FakePyewf:
-        @staticmethod
-        def glob(path: str):
-            return [path]
-
-        class handle:
-            def open(self, _files):
-                pass
-
-            def seek(self, _offset):
-                pass
-
-            def read(self, _size):
-                return b""
-
-            def get_media_size(self):
-                return 4096
-
-            def close(self):
-                pass
-
-    def fake_import(name: str):
-        if name == "pytsk3":
-            return FakePytsk3
-        if name == "pyewf":
-            return FakePyewf
-        raise ImportError(name)
-
-    with patch("backend.modules.evidence_tsk.importlib.import_module", side_effect=fake_import):
+    with patch("backend.modules.evidence_tsk.ForensicImageSession", FakeSession):
         res = EvidenceTSKPlugin().run(
             case_db_path=case_db,
             evidence_path=fake_e01,
@@ -230,7 +164,6 @@ def test_tsk_evidence_fallback_to_fs_info_offset_zero_on_volume_info_failure(tmp
 
     assert res.success is True
     assert res.records_ingested == 2
-    assert fs_calls == [0]
     extracted_hist = case_db.parent / "extracted" / ev_id / "home" / "tracy" / ".bash_history"
     extracted_auth = case_db.parent / "extracted" / ev_id / "var" / "log" / "auth.log"
     assert extracted_hist.is_file()

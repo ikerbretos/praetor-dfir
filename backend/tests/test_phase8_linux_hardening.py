@@ -14,7 +14,7 @@ from backend.modules.evidence_tsk import EvidenceTSKPlugin
 from backend.modules.linux_artifacts import LinuxArtifactsPlugin
 
 
-def test_e01_uses_pyewf_glob_and_reports_missing_segment_file(tmp_path: Path) -> None:
+def test_e01_uses_dissect_and_reports_missing_segment_file(tmp_path: Path) -> None:
     cm = CaseManager(cases_dir=tmp_path / "cases", global_db_path=tmp_path / "global.db")
     case = cm.create_case("E01 Multisegment", "Test", "Perito")
     case_db = Path(case["db_path"])
@@ -22,37 +22,12 @@ def test_e01_uses_pyewf_glob_and_reports_missing_segment_file(tmp_path: Path) ->
     e01.write_bytes(b"EVF")
     ev_id = cm.register_evidence(case["case_id"], e01.name, str(e01), "disk_image", actor="Perito")["evidence_id"]
 
-    glob_calls: list[str] = []
-
-    class FakePytsk3:
-        TSK_IMG_TYPE_EXTERNAL = 0
-        class Img_Info:
-            pass
-
-    class FakePyewf:
-        @staticmethod
-        def glob(path: str):
-            glob_calls.append(path)
-            return [path, str(tmp_path / "disk.E02")]
-
-        class handle:
-            def open(self, _files):
-                raise OSError("libewf_handle_open: missing segment file disk.E02")
-
-            def close(self):
-                pass
-
-    def fake_import(name: str):
-        if name == "pytsk3":
-            return FakePytsk3
-        if name == "pyewf":
-            return FakePyewf
-        raise ImportError(name)
-
-    with patch("backend.modules.evidence_tsk.importlib.import_module", side_effect=fake_import):
+    with patch(
+        "backend.core.forensic_image.ForensicImageSession._open_with_dissect",
+        side_effect=FileNotFoundError("Missing segment file disk.E02"),
+    ):
         res = EvidenceTSKPlugin().run(case_db, e01, tmp_path / "out", evidence_id=ev_id)
 
-    assert glob_calls == [str(e01)]
     assert res.success is False
     assert "Imagen E01 incompleta" in res.error_message
     assert "segmento" in res.error_message

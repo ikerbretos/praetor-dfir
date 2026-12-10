@@ -29,6 +29,7 @@ _TRANSVERSAL_MODULES = [
     "email_parser",
     "hindsight",
     "firefox_native",
+    "exiftool",
     "yara",
     "volatility3",
     "tsk_evidence",
@@ -48,11 +49,13 @@ _OS_MODULES: dict[str, list[str]] = {
         "mftecmd",
         "evtxecmd",
         "recmd",
+        "wxtcmd",
         "hayabusa",
         "chainsaw",
     ],
-    "macos": ["mac_apt", "mac_unified_logs"],
+    "macos": ["mac_apt", "plaso"],
     "linux": ["linux_artifacts", "plaso"],
+    "email": ["email_parser"],
 }
 
 
@@ -128,6 +131,8 @@ class OSProfiler:
     @staticmethod
     def recommend_modules(os_family: str) -> list[str]:
         fam = (os_family or "unknown").strip().lower()
+        if fam == "email":
+            return ["email_parser"]
         specific = _OS_MODULES.get(fam, [])
         # Sin duplicados manteniendo orden
         seen: set[str] = set()
@@ -241,60 +246,39 @@ class OSProfiler:
 
     @classmethod
     def profile_image(cls, image_path: Path) -> OSProfile:
-        from backend.modules.evidence_tsk import (
-            E01_EXTS,
-            _detect_fs_label,
-            _import_forensic_libs,
-            _open_ewf_img_info,
-            _open_filesystems,
-        )
+        from backend.core.forensic_image import ForensicImageSession
 
-        is_e01 = image_path.suffix.lower() in E01_EXTS
-        ewf_handle = None
-        img_info = None
         try:
-            pytsk3, pyewf = _import_forensic_libs(require_pyewf=is_e01)
-            if is_e01:
-                img_info, ewf_handle = _open_ewf_img_info(pytsk3, pyewf, image_path)
-            else:
-                img_info = pytsk3.Img_Info(str(image_path))
+            with ForensicImageSession(image_path) as session:
+                fs_label = ", ".join(session.fs_labels) or "desconocido"
 
-            fs_handles = _open_filesystems(pytsk3, img_info)
-            dir_type = getattr(pytsk3, "TSK_FS_META_TYPE_DIR", 2)
+                def _read_fs_file(fpath: str, max_bytes: int = 262144) -> bytes | None:
+                    try:
+                        chunk, _, _ = session.read_file_bytes(fpath, offset=0, length=max_bytes)
+                        return chunk
+                    except Exception:
+                        return None
 
-            def _read_fs_file(fs_info: Any, fpath: str, max_bytes: int = 262144) -> bytes | None:
-                try:
-                    f = fs_info.open(path=fpath)
-                    size = min(int(getattr(f.info.meta, "size", 0) or 0), max_bytes)
-                    return f.read_random(0, size) if size > 0 else b""
-                except Exception:
-                    return None
+                def _list_fs_dir(dpath: str) -> list[str]:
+                    out: list[str] = []
+                    try:
+                        for ent in session.list_dir(dpath):
+                            if ent.is_dir:
+                                cleaned = _clean_user_dir_name(ent.name)
+                                if cleaned:
+                                    out.append(cleaned)
+                    except Exception:
+                        pass
+                    return out
 
-            def _list_fs_dir(fs_info: Any, dpath: str) -> list[str]:
-                out: list[str] = []
-                try:
-                    for entry in fs_info.open_dir(path=dpath):
-                        raw_name = getattr(entry.info.name, "name", b"")
-                        name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, (bytes, bytearray)) else str(raw_name)
-                        meta = getattr(entry.info, "meta", None)
-                        if meta and getattr(meta, "type", None) == dir_type:
-                            cleaned = _clean_user_dir_name(name)
-                            if cleaned:
-                                out.append(cleaned)
-                except Exception:
-                    pass
-                return out
-
-            for _offset, fs_info in fs_handles:
-                fs_label = _detect_fs_label(pytsk3, fs_info)
-                root_names = {n.lower() for n in _list_fs_dir(fs_info, "/")}
+                root_names = {n.lower() for n in _list_fs_dir("/")}
 
                 # macOS
-                plist_bytes = _read_fs_file(fs_info, "/System/Library/CoreServices/SystemVersion.plist")
+                plist_bytes = _read_fs_file("/System/Library/CoreServices/SystemVersion.plist")
                 if plist_bytes is not None or fs_label.upper() in ("HFS+", "APFS") or ({"applications", "users", "library"} <= root_names):
                     os_label, os_version = _parse_macos_plist(plist_bytes) if plist_bytes else ("macOS / OS X", "")
-                    users = _list_fs_dir(fs_info, "/Users")
-                    if _list_fs_dir(fs_info, "/private/var/root") or "private" in root_names:
+                    users = _list_fs_dir("/Users")
+                    if _list_fs_dir("/private/var/root") or "private" in root_names:
                         if "root" not in users:
                             users.append("root")
                     return OSProfile(
@@ -309,13 +293,13 @@ class OSProfiler:
 
                 # Windows
                 has_win = (
-                    _read_fs_file(fs_info, "/Windows/System32/config/SOFTWARE", 16) is not None
-                    or _read_fs_file(fs_info, "/Windows/System32/config/SAM", 16) is not None
-                    or _read_fs_file(fs_info, "/$MFT", 16) is not None
+                    _read_fs_file("/Windows/System32/config/SOFTWARE", 16) is not None
+                    or _read_fs_file("/Windows/System32/config/SAM", 16) is not None
+                    or _read_fs_file("/$MFT", 16) is not None
                     or "windows" in root_names
                 )
                 if has_win:
-                    users = _list_fs_dir(fs_info, "/Users")
+                    users = _list_fs_dir("/Users")
                     return OSProfile(
                         os_family="windows",
                         os_version="",
@@ -327,18 +311,18 @@ class OSProfiler:
                     )
 
                 # Linux
-                os_rel_bytes = _read_fs_file(fs_info, "/etc/os-release")
-                passwd_bytes = _read_fs_file(fs_info, "/etc/passwd")
+                os_rel_bytes = _read_fs_file("/etc/os-release")
+                passwd_bytes = _read_fs_file("/etc/passwd")
                 if os_rel_bytes is not None or passwd_bytes is not None or ({"etc", "var"} <= root_names):
                     os_label, os_version = (
                         _parse_linux_os_release(os_rel_bytes.decode("utf-8", errors="replace"))
                         if os_rel_bytes
                         else ("Linux / Unix", "")
                     )
-                    hn_bytes = _read_fs_file(fs_info, "/etc/hostname", 256)
+                    hn_bytes = _read_fs_file("/etc/hostname", 256)
                     hostname = hn_bytes.decode("utf-8", errors="replace").strip() if hn_bytes else ""
                     users = _parse_passwd_users(passwd_bytes.decode("utf-8", errors="replace")) if passwd_bytes else []
-                    for u in _list_fs_dir(fs_info, "/home"):
+                    for u in _list_fs_dir("/home"):
                         if u not in users:
                             users.append(u)
                     if "root" in root_names and "root" not in users:
@@ -354,17 +338,6 @@ class OSProfiler:
                     )
         except Exception:
             pass
-        finally:
-            try:
-                if img_info is not None and hasattr(img_info, "close"):
-                    img_info.close()
-            except Exception:
-                pass
-            try:
-                if ewf_handle is not None and hasattr(ewf_handle, "close"):
-                    ewf_handle.close()
-            except Exception:
-                pass
 
         return OSProfile(recommended_modules=cls.recommend_modules("unknown"))
 

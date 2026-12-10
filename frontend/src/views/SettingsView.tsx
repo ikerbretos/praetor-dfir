@@ -48,6 +48,7 @@ export const SettingsView: React.FC = () => {
   const [hasGithubToken, setHasGithubToken] = useState(false);
   const [showGithubToken, setShowGithubToken] = useState(false);
   const [showTokenConfig, setShowTokenConfig] = useState(false);
+  const [tsaUrl, setTsaUrl] = useState("https://freetsa.org/tsr");
 
   const [showModal, setShowModal] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -70,6 +71,7 @@ export const SettingsView: React.FC = () => {
   });
 
   const pollTimerRef = useRef<number | null>(null);
+  const progressDedupeRef = useRef<Record<string, string>>({});
 
   const loadModules = useCallback(async (forceCheck = false) => {
     setModulesLoading(true);
@@ -95,6 +97,9 @@ export const SettingsView: React.FC = () => {
         setHasGithubToken(Boolean(g.has_token));
       }
     }).catch(() => {});
+    api.getTsaSettings().then((t) => {
+      if (!cancelled && t.tsa_url) setTsaUrl(t.tsa_url);
+    }).catch(() => {});
     api.getProfile().then((p) => { if (!cancelled) setProfile(p); }).catch(() => {});
     api.getAiSettings().then((cfg) => {
       if (cancelled) return;
@@ -119,14 +124,21 @@ export const SettingsView: React.FC = () => {
     return () => { cancelled = true; };
   }, [loadModules]);
 
-  // WebSocket /ws en tiempo real para progreso de descargas y extracción
+  // WebSocket /ws en tiempo real para progreso de descargas y extracción (compatible StrictMode + deduplicado)
   useEffect(() => {
+    let active = true;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
     ws.onmessage = (ev) => {
+      if (!active) return;
       try {
         const msg = JSON.parse(ev.data) as ModuleInstallProgressEvent | BatchInstallProgressEvent;
         if (msg.type === "module_install_progress" && msg.module_id) {
+          const dedupeKey = `${msg.status}:${msg.progress}:${msg.message}`;
+          if (progressDedupeRef.current[msg.module_id] === dedupeKey) {
+            return;
+          }
+          progressDedupeRef.current[msg.module_id] = dedupeKey;
           setProgressByModule((prev) => ({ ...prev, [msg.module_id]: msg }));
           if (msg.status === "completed") {
             loadModules(false);
@@ -146,7 +158,11 @@ export const SettingsView: React.FC = () => {
         // Ignorar payloads no JSON
       }
     };
-    return () => ws.close();
+    return () => {
+      active = false;
+      ws.onmessage = null;
+      ws.close();
+    };
   }, [loadModules]);
 
   // Polling auxiliar mientras una instalación masiva o individual está activa
@@ -330,6 +346,27 @@ export const SettingsView: React.FC = () => {
             <input placeholder="Empresa / Laboratorio" value={profile.company} onChange={(e) => setProfile({ ...profile, company: e.target.value })} className="bg-[#F9FAFB] border border-[#E5E7EB] rounded px-3 py-2" />
             <input placeholder="Ciudad" value={profile.city} onChange={(e) => setProfile({ ...profile, city: e.target.value })} className="bg-[#F9FAFB] border border-[#E5E7EB] rounded px-3 py-2" />
             <input placeholder="Correo electrónico" value={profile.email} onChange={(e) => setProfile({ ...profile, email: e.target.value })} className="bg-[#F9FAFB] border border-[#E5E7EB] rounded px-3 py-2" />
+          </div>
+          <div className="pt-3 border-t border-[#E5E7EB] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#111827]">Autoridad de Sellado de Tiempo (TSA RFC 3161)</span>
+              <button
+                type="button"
+                onClick={() => api.updateTsaSettings(tsaUrl).then(() => showSaved("URL TSA guardada"))}
+                className="px-3 py-1 rounded bg-[#F9FAFB] border border-[#E5E7EB] hover:border-[#0B3DBA] text-xs font-semibold text-[#0B3DBA]"
+              >
+                Guardar TSA
+              </button>
+            </div>
+            <input
+              placeholder="https://freetsa.org/tsr"
+              value={tsaUrl}
+              onChange={(e) => setTsaUrl(e.target.value)}
+              className="w-full bg-[#F9FAFB] border border-[#E5E7EB] rounded px-3 py-2 text-xs font-mono"
+            />
+            <p className="text-[11px] text-[#6B7280]">
+              Configurable para usar TSAs cualificadas (FNMT, DigiCert, corporativa o https://freetsa.org/tsr). Nunca se contacta automáticamente.
+            </p>
           </div>
         </div>
       )}

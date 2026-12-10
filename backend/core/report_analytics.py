@@ -184,6 +184,10 @@ def build_dynamic_case_analytics(case_db_path: Path) -> dict[str, Any]:
         bookmarks = [dict(r) for r in conn.execute("SELECT * FROM bookmarks ORDER BY id ASC").fetchall()]
         module_runs = [dict(r) for r in conn.execute("SELECT * FROM module_runs ORDER BY started_at_utc ASC").fetchall()]
         audit_logs = [dict(r) for r in conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()]
+        try:
+            timestamps_raw = [dict(r) for r in conn.execute("SELECT * FROM timestamps ORDER BY id ASC").fetchall()]
+        except Exception:
+            timestamps_raw = []
 
     target_os = (caso.get("target_os") or "any").strip().lower()
     categories: dict[str, dict[str, Any]] = {}
@@ -265,6 +269,7 @@ def build_dynamic_case_analytics(case_db_path: Path) -> dict[str, Any]:
         if mad_day:
             bucket["days"].add(mad_day)
         item_entry = {
+            "id": art.get("id"),
             "priority": prio,
             "timestamp_utc": art.get("timestamp_utc") or "",
             "ts_madrid": mad_ts,
@@ -328,16 +333,66 @@ def build_dynamic_case_analytics(case_db_path: Path) -> dict[str, Any]:
 
     charts = _generate_charts(active_categories, timeline_events)
 
+    # Enriquecer bookmarks con timestamp Madrid/UTC, referencia original y SHA-256
+    art_by_id = {str(a["id"]): a for a in all_artifacts if a.get("id") is not None}
+    enriched_bookmarks: list[dict[str, Any]] = []
+    for bm in bookmarks:
+        t_type = str(bm.get("target_type") or "")
+        t_id = str(bm.get("target_id") or "")
+        matched_art = art_by_id.get(t_id) if t_type in ("artifact", "email") else None
+        raw_obj: dict[str, Any] = {}
+        if matched_art:
+            try:
+                raw_obj = json.loads(matched_art.get("raw_json") or "{}")
+            except Exception:
+                raw_obj = {}
+        ts_src = (matched_art.get("timestamp_utc") if matched_art else None) or bm.get("created_at_utc")
+        bm_mad, _, bm_utc = to_madrid_time(ts_src)
+        sha_val = ""
+        if isinstance(raw_obj, dict):
+            sha_val = str(raw_obj.get("sha256") or raw_obj.get("file_sha256") or raw_obj.get("hash") or "")
+        if not sha_val and bm.get("notes"):
+            import re as _re
+            m_sha = _re.search(r"\b[a-fA-F0-9]{64}\b", str(bm["notes"]))
+            if m_sha:
+                sha_val = m_sha.group(0).lower()
+        ref_str = (
+            (matched_art.get("path") or matched_art.get("summary") or matched_art.get("name") or "")
+            if matched_art
+            else f"{t_type} #{t_id}"
+        )
+        cat_lbl = (
+            str(raw_obj.get("report_category") or "") if isinstance(raw_obj, dict) else ""
+        ) or (str(bm.get("tags") or "").strip() or "Marcador pericial")
+        enriched_bookmarks.append({
+            **bm,
+            "category": cat_lbl,
+            "ts_madrid": bm_mad,
+            "ts_utc": bm_utc,
+            "source_ref": ref_str,
+            "hash_sha256": sha_val,
+            "artifact_db_id": matched_art.get("id") if matched_art else None,
+        })
+
+    timestamps: list[dict[str, Any]] = []
+    for ts in timestamps_raw:
+        ts_path = Path(str(ts.get("tsr_path") or ""))
+        timestamps.append({
+            **ts,
+            "tsr_filename": ts_path.name if ts_path.name else f"seal_{ts.get('id')}.tsr",
+        })
+
     return {
         "caso": caso,
         "evidences": evidences,
         "active_categories": active_categories,
         "used_modules": list(used_modules.values()),
         "alerts": alerts,
-        "bookmarks": bookmarks,
+        "bookmarks": enriched_bookmarks,
         "timeline": timeline_events[:100],
         "module_runs": module_runs,
         "audit_logs": audit_logs,
+        "timestamps": timestamps,
         "kpis": kpis,
         "charts": charts,
     }

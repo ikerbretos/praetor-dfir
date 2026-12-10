@@ -1,5 +1,7 @@
 <div align="center">
 
+<p align="center"><img src="assets/praetor-logo-banner.png" alt="PRAETOR DFIR" width="420" /></p>
+
 # PRAETOR DFIR
 
 **Plataforma Open Source de Análisis Forense Digital y Respuesta a Incidentes (DFIR) Multi-SO**
@@ -10,6 +12,7 @@
 [![SQLite](https://img.shields.io/badge/Storage-SQLite%20WAL%20%2B%20FTS5-003B57?logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![OS Support](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-4B5563)](#cobertura-forense-multi-so)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-0B3DBA)](https://github.com/ikerbretos/praetor-dfir/releases)
 
 *Unifica la ingesta de herramientas DFIR líderes (EZ Tools, Hayabusa, Chainsaw, mac_apt, Dissect, Volatility 3, YARA) en una interfaz web local rápida, trazable y orientada al peritaje.*
 

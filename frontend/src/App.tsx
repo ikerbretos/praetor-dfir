@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { CaseItem, api } from "./api/client";
+import { CaseItem, GlobalSearchHit, api } from "./api/client";
 import { AuditFooter } from "./components/AuditFooter";
+import { GlobalSearchModal } from "./components/GlobalSearchModal";
 import { Sidebar, ViewId } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { BookmarksView } from "./views/BookmarksView";
@@ -25,6 +26,36 @@ export function App() {
   const [casesList, setCasesList] = useState<CaseItem[]>([]);
   const [explorerCategory, setExplorerCategory] = useState<string>("");
   const [explorerHighSev, setExplorerHighSev] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && activeCase) {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, [activeCase]);
+
+  const handleGlobalSearchHit = (hit: GlobalSearchHit, query: string) => {
+    if (hit.kind === "artifact") {
+      setExplorerCategory("");
+      setExplorerHighSev(false);
+      setExplorerQuery(query);
+      setActiveView("explorer");
+    } else if (hit.kind === "email") {
+      setActiveView("emails");
+    } else if (hit.kind === "timeline") {
+      setTimelineAnchorId(hit.artifact_id ?? null);
+      setActiveView("timeline");
+    } else if (hit.kind === "bookmark") {
+      setActiveView("bookmarks");
+    } else if (hit.kind === "evidence") {
+      setActiveView("filesystem");
+    }
+  };
 
   useEffect(() => {
     api.listCases().then((cases) => {
@@ -42,7 +73,15 @@ export function App() {
 
   return (
     <div className="h-screen bg-[#F3F4F6] text-[#111827] flex flex-col overflow-hidden">
-      <TopBar activeCase={activeCase} cases={casesList} onSelectCase={handleSelectCase} />
+      <TopBar activeCase={activeCase} cases={casesList} onSelectCase={handleSelectCase} onOpenSearch={() => setSearchOpen(true)} />
+      {activeCase && (
+        <GlobalSearchModal
+          caseId={activeCase.case_id}
+          open={searchOpen}
+          onClose={() => setSearchOpen(false)}
+          onSelectHit={handleGlobalSearchHit}
+        />
+      )}
       <div className="flex-1 flex min-h-0">
         <Sidebar activeView={activeView} onSelect={setActiveView} hasActiveCase={!!activeCase} />
         <div className="flex-1 flex flex-col min-w-0">

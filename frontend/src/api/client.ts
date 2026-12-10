@@ -290,6 +290,26 @@ export interface EmailDetail {
   is_bookmarked: boolean;
 }
 
+export function formatApiError(raw: string, status: number): string {
+  const txt = (raw || "").trim();
+  if (!txt) return `Error HTTP ${status}`;
+  try {
+    const parsed = JSON.parse(txt) as { detail?: unknown; message?: unknown; error?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail.trim();
+    if (Array.isArray(parsed.detail)) {
+      const msgs = parsed.detail
+        .map((item) => (typeof item === "object" && item && "msg" in item ? String((item as { msg: unknown }).msg) : String(item)))
+        .filter(Boolean);
+      if (msgs.length > 0) return msgs.join("; ");
+    }
+    if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim();
+    if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim();
+  } catch {
+    // Respuesta no JSON
+  }
+  return txt;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
@@ -297,7 +317,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const err = await res.text();
-    throw new Error(err || `HTTP ${res.status}`);
+    throw new Error(formatApiError(err, res.status));
   }
   if (res.status === 204) return undefined as T;
   return res.json();
@@ -322,13 +342,31 @@ export const api = {
     req<EvidenceItem>(`/api/cases/${caseId}/evidences`, { method: "POST", body: JSON.stringify(data) }),
   getAuditLogs: (caseId: string) => req<Record<string, unknown>[]>(`/api/cases/${caseId}/audit?limit=50`),
   getAnalysisStatus: (caseId: string) => req<AnalysisStatusResponse>(`/api/cases/${caseId}/analysis-status`),
-  getFilesystemTree: (caseId: string, evidenceId = "", path = "/") => {
+  getFilesystemTree: (
+    caseId: string,
+    evidenceId = "",
+    path = "/",
+    partitionIndex?: number | null,
+    vssIndex?: number | null,
+  ) => {
     const sp = new URLSearchParams({ path });
     if (evidenceId && evidenceId !== "all") sp.set("evidence_id", evidenceId);
+    if (partitionIndex !== undefined && partitionIndex !== null) sp.set("partition_index", String(partitionIndex));
+    if (vssIndex !== undefined && vssIndex !== null) sp.set("vss_index", String(vssIndex));
     return req<FilesystemTreeResponse>(`/api/cases/${caseId}/filesystem/tree?${sp.toString()}`);
   },
-  getFilesystemHex: (caseId: string, evidenceId: string, path: string, offset = 0, length = 4096) => {
+  getFilesystemHex: (
+    caseId: string,
+    evidenceId: string,
+    path: string,
+    offset = 0,
+    length = 4096,
+    partitionIndex?: number | null,
+    vssIndex?: number | null,
+  ) => {
     const sp = new URLSearchParams({ evidence_id: evidenceId, path, offset: String(offset), length: String(length) });
+    if (partitionIndex !== undefined && partitionIndex !== null) sp.set("partition_index", String(partitionIndex));
+    if (vssIndex !== undefined && vssIndex !== null) sp.set("vss_index", String(vssIndex));
     return req<FilesystemHexResponse>(`/api/cases/${caseId}/filesystem/hex?${sp.toString()}`);
   },
   listMedia: (caseId: string, params: { evidence_id?: string; media_type?: string; limit?: number; offset?: number } = {}) => {
@@ -371,6 +409,7 @@ export const api = {
   installModule: (moduleId: string) => req<{ status: string; module_id: string }>(`/api/modules/${encodeURIComponent(moduleId)}/install`, { method: "POST" }),
   installAllModules: () => req<{ status: string; queued?: string[]; total?: number }>("/api/modules/install-all", { method: "POST" }),
   installModulesBatch: (module_ids: string[]) => req<{ status: string; queued: string[]; total: number }>("/api/modules/install-batch", { method: "POST", body: JSON.stringify({ module_ids }) }),
+  getRecommendedModules: (osFamily: string) => req<{ os_family: string; recommended_modules: string[] }>(`/api/modules/recommended/${encodeURIComponent(osFamily)}`),
   checkSystemUpdate: (force = false) => req<SystemUpdateCheckResponse>(`/api/system/update-check${force ? "?force=true" : ""}`),
   getGithubSettings: () => req<{ github_token: string; has_token: boolean }>("/api/settings/github"),
   updateGithubSettings: (github_token: string) => req<{ github_token: string; has_token: boolean }>("/api/settings/github", { method: "PUT", body: JSON.stringify({ github_token }) }),
@@ -458,7 +497,90 @@ export const api = {
 
   saveSummary: (caseId: string, text: string, actor = "perito") =>
     req<{ status: string }>(`/api/cases/${caseId}/reports/summary`, { method: "PUT", body: JSON.stringify({ text, actor }) }),
+  verifyAuditChain: (caseId: string) => req<AuditVerifyResponse>(`/api/cases/${caseId}/audit/verify`),
+  rebuildFts: (caseId: string) => req<{ status: string; artifacts_indexed: number; timeline_indexed: number }>(`/api/cases/${caseId}/search/rebuild-fts`, { method: "POST" }),
+  globalSearch: (caseId: string, q: string, limit = 10) =>
+    req<GlobalSearchResponse>(`/api/cases/${caseId}/search/global?q=${encodeURIComponent(q)}&limit=${limit}`),
+  getFilesystemPartitions: (caseId: string, evidenceId = "") => {
+    const qs = evidenceId ? `?evidence_id=${encodeURIComponent(evidenceId)}` : "";
+    return req<{ evidence_id: string; is_image: boolean; partitions: FilesystemPartitionItem[] }>(`/api/cases/${caseId}/filesystem/partitions${qs}`);
+  },
+  unlockBitlockerPartition: (caseId: string, data: { evidence_id: string; partition_index: number; recovery_key: string; actor?: string }) =>
+    req<{ status: string; unlocked: boolean; partition_index: number }>(`/api/cases/${caseId}/filesystem/unlock`, { method: "POST", body: JSON.stringify(data) }),
+  listVssSnapshots: (caseId: string, evidenceId = "", partitionIndex = 0) => {
+    const sp = new URLSearchParams({ partition_index: String(partitionIndex) });
+    if (evidenceId) sp.set("evidence_id", evidenceId);
+    return req<{ evidence_id: string; partition_index: number; snapshots: VssSnapshotItem[] }>(`/api/cases/${caseId}/filesystem/vss?${sp.toString()}`);
+  },
+  listTimestamps: (caseId: string) => req<TimestampSealItem[]>(`/api/cases/${caseId}/timestamps`),
+  sealTimestamp: (caseId: string, data: { target_type: string; tsa_url?: string; actor?: string }) =>
+    req<TimestampSealItem>(`/api/cases/${caseId}/timestamps/seal`, { method: "POST", body: JSON.stringify(data) }),
+  getTsaSettings: () => req<{ tsa_url: string }>("/api/settings/tsa"),
+  updateTsaSettings: (tsa_url: string) => req<{ tsa_url: string }>("/api/settings/tsa", { method: "PUT", body: JSON.stringify({ tsa_url }) }),
 };
+
+export interface AuditVerifyResponse {
+  valid: boolean;
+  total_entries: number;
+  verified_entries: number;
+  broken_at_id: number | null;
+  last_hash: string;
+}
+
+export interface TimestampSealItem {
+  id: number;
+  target_type: string;
+  target_name: string;
+  sha256_hash: string;
+  tsa_url: string;
+  tsr_path: string;
+  timestamp_utc: string;
+  status: string;
+  tsr_exists?: boolean;
+  tsr_filename?: string;
+}
+
+export interface GlobalSearchHit {
+  id: number | string;
+  kind: "artifact" | "email" | "timeline" | "bookmark" | "evidence";
+  title: string;
+  subtitle: string;
+  snippet: string;
+  timestamp_utc: string;
+  severity?: string;
+  evidence_id?: string;
+  artifact_id?: number | null;
+}
+
+export interface GlobalSearchResponse {
+  query: string;
+  total_count: number;
+  groups: {
+    artifacts: GlobalSearchHit[];
+    emails: GlobalSearchHit[];
+    timeline: GlobalSearchHit[];
+    bookmarks: GlobalSearchHit[];
+    evidences: GlobalSearchHit[];
+  };
+}
+
+export interface FilesystemPartitionItem {
+  partition_index: number;
+  offset: number;
+  size: number;
+  encrypted: boolean;
+  encryption_type: string | null;
+  unlocked: boolean;
+  fs_label: string;
+}
+
+export interface VssSnapshotItem {
+  vss_index: number;
+  copy_id: string;
+  created_utc: string;
+  created_madrid: string;
+  volume_size: number;
+}
 
 
 

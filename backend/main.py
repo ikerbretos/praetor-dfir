@@ -11,7 +11,7 @@ from backend.api.filesystem import router as filesystem_router
 from backend.api.media import router as media_router
 from backend.api.ws import router as ws_router
 from backend.api.analysis import router as analysis_router
-from backend.api.reports import router as reports_router
+from backend.api.reports import router as reports_router, timestamps_router
 from backend.api.profile import router as profile_router, settings_router
 from backend.core.config import settings
 from backend.core.database import init_global_db
@@ -49,6 +49,7 @@ app.include_router(media_router)
 app.include_router(ws_router)
 app.include_router(analysis_router)
 app.include_router(reports_router)
+app.include_router(timestamps_router)
 app.include_router(profile_router)
 app.include_router(settings_router)
 

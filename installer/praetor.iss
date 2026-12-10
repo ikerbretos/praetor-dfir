@@ -1,6 +1,6 @@
 ; Script de Inno Setup 6 para PRAETOR DFIR
 #define MyAppName "PRAETOR DFIR"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "PRAETOR DFIR Project"
 #define MyAppURL "https://github.com/ikerbretos/praetor-dfir"
 

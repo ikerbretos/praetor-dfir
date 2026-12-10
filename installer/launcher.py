@@ -66,20 +66,24 @@ def _wait_for_health(base_url: str, timeout_sec: float = 40.0) -> bool:
 
 
 def _create_tray_image():
-    from PIL import Image, ImageDraw
+    from PIL import Image
 
-    ico_path = Path(__file__).resolve().parent / "praetor.ico"
-    if ico_path.is_file():
-        try:
-            return Image.open(ico_path)
-        except Exception:
-            pass
+    inst_dir = Path(__file__).resolve().parent
+    candidates = [
+        inst_dir / "praetor-icon.png",
+        inst_dir / "praetor.ico",
+        APP_ROOT / "frontend" / "dist" / "praetor-icon.png",
+        APP_ROOT / "frontend" / "public" / "praetor-icon.png",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                img = Image.open(cand).convert("RGBA")
+                return img.resize((64, 64), Image.Resampling.LANCZOS)
+            except Exception:
+                continue
 
-    img = Image.new("RGBA", (64, 64), (11, 61, 186, 255))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle((6, 6, 57, 57), outline=(255, 255, 255, 230), width=3)
-    draw.polygon([(22, 18), (44, 18), (44, 34), (30, 34), (30, 48), (22, 48)], fill=(255, 255, 255, 255))
-    return img
+    return Image.new("RGBA", (64, 64), (16, 24, 43, 255))
 
 
 def main() -> None:

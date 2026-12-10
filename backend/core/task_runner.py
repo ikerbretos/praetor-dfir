@@ -21,19 +21,18 @@ from backend.core.audit import log_audit_event, utc_now_iso
 from backend.core.os_profiler import OSProfiler
 from backend.core.correlator import IncidentCorrelator
 from backend.core.database import get_case_db, get_global_db
-from backend.modules.evidence_tsk import (
+from backend.core.forensic_image import (
     E01_EXTS,
+    IMAGE_EXTS,
+    ForensicImageSession,
+    _ts_to_epoch,
+)
+from backend.modules.evidence_tsk import (
     EXCLUDED_OS_NOISE_DIRS,
     MAX_EXTRACT_FILES,
-    _detect_fs_label,
-    _import_forensic_libs,
     _is_relevant_forensic_file,
-    _open_ewf_img_info,
-    _open_filesystems,
 )
 from backend.modules.registry import get_saved_tool_path, plugin_registry
-
-IMAGE_EXTS = {".e01", ".ex01", ".dd", ".raw", ".img", ".001", ".vmdk", ".vhd"}
 
 
 class ConnectionManager:
@@ -288,85 +287,56 @@ def detect_evidence_os(evidence_path: Path, case_db_path: Path | None = None) ->
             info = {"target_os": "linux", "os_label": pretty, "hostname": hn}
 
     elif evidence_path.is_file() and evidence_path.suffix.lower() in IMAGE_EXTS:
-        ewf_handle = None
-        img_info = None
-        try:
-            is_e01 = evidence_path.suffix.lower() in E01_EXTS
-            pytsk3, pyewf = _import_forensic_libs(require_pyewf=is_e01)
-            if is_e01:
-                img_info, ewf_handle = _open_ewf_img_info(pytsk3, pyewf, evidence_path)
-            else:
-                img_info = pytsk3.Img_Info(str(evidence_path))
+        from backend.core.forensic_image import ForensicImageSession
 
-            fs_handles = _open_filesystems(pytsk3, img_info)
-            for _offset, fs_info in fs_handles:
-                fs_label = _detect_fs_label(pytsk3, fs_info)
+        def _read_session_small_file(sess: ForensicImageSession, fpath: str, max_bytes: int = 16384) -> str:
+            try:
+                chunk, _, _ = sess.read_file_bytes(fpath, offset=0, length=max_bytes)
+                return chunk.decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+
+        try:
+            with ForensicImageSession(evidence_path) as session:
+                fs_label = ", ".join(session.fs_labels) or "desconocido"
                 try:
-                    root_names = {
-                        (
-                            e.info.name.name.decode("utf-8", errors="replace")
-                            if isinstance(e.info.name.name, (bytes, bytearray))
-                            else str(e.info.name.name)
-                        ).lower()
-                        for e in fs_info.open_dir("/")
-                    }
+                    root_names = {e.name.lower() for e in session.list_dir("/")}
                 except Exception:
                     root_names = set()
 
                 if "windows" in root_names or ("ntfs" in fs_label.lower() and "users" in root_names and "etc" not in root_names):
                     info = {"target_os": "windows", "os_label": f"Microsoft Windows ({fs_label})", "hostname": ""}
-                    break
-
-                is_macos = (
+                elif (
                     fs_label.upper() in ("HFS+", "APFS")
                     or ("applications" in root_names and "users" in root_names)
                     or ("system" in root_names and "library" in root_names)
                     or ".ds_store" in root_names
-                )
-                if is_macos:
+                ):
                     plist_raw = b""
                     try:
-                        pf = fs_info.open("/System/Library/CoreServices/SystemVersion.plist")
-                        psize = min(int(getattr(getattr(pf, "info", None), "meta", None).size or 0), 16384)
-                        if psize > 0:
-                            plist_raw = pf.read_random(0, psize)
+                        plist_raw, _, _ = session.read_file_bytes("/System/Library/CoreServices/SystemVersion.plist", 0, 16384)
                     except Exception:
                         pass
                     pretty = _parse_macos_system_version(plist_raw) or f"macOS ({fs_label})"
-                    hn = _read_tsk_small_file(fs_info, "/private/etc/hostname").strip()
+                    hn = _read_session_small_file(session, "/private/etc/hostname").strip()
                     info = {"target_os": "macos", "os_label": pretty, "hostname": hn}
-                    break
-
-                is_unix_or_linux = (
-                    fs_label.lower() in ("ext2", "ext3", "ext4", "ext")
+                elif (
+                    any(ext in fs_label.lower() for ext in ("ext2", "ext3", "ext4", "ext"))
                     or bool(root_names & {"etc", "var", "home", "private", "usr", "sbin", "bin"})
-                )
-                if is_unix_or_linux:
-                    os_rel_txt = _read_tsk_small_file(fs_info, "/etc/os-release")
+                ):
+                    os_rel_txt = _read_session_small_file(session, "/etc/os-release")
                     pretty = f"Linux / Unix ({fs_label})"
                     for line in os_rel_txt.splitlines():
                         if line.startswith("PRETTY_NAME="):
                             pretty = f"{line.split('=', 1)[1].strip().strip('"')} ({fs_label})"
                             break
                     hn = (
-                        _read_tsk_small_file(fs_info, "/etc/hostname").strip()
-                        or _read_tsk_small_file(fs_info, "/private/etc/hostname").strip()
+                        _read_session_small_file(session, "/etc/hostname").strip()
+                        or _read_session_small_file(session, "/private/etc/hostname").strip()
                     )
                     info = {"target_os": "linux", "os_label": pretty, "hostname": hn}
-                    break
         except Exception as exc:
-            print(f"[detect_evidence_os] Aviso con pytsk3/pyewf en {evidence_path}: {exc}", file=sys.stderr)
-        finally:
-            try:
-                if img_info is not None and hasattr(img_info, "close"):
-                    img_info.close()
-            except Exception:
-                pass
-            try:
-                if ewf_handle is not None and hasattr(ewf_handle, "close"):
-                    ewf_handle.close()
-            except Exception:
-                pass
+            print(f"[detect_evidence_os] Aviso con Dissect/TSK en {evidence_path}: {exc}", file=sys.stderr)
 
         if info["target_os"] == "unknown":
             try:
@@ -404,143 +374,44 @@ def extract_key_artifacts_from_image(
     force_email_extract: bool = False,
     force_reextract: bool = False,
 ) -> Path:
-    """Extrae artefactos clave Windows/Linux/Unix/macOS desde .E01/.dd/.raw vía pyewf + pytsk3 (con fallback offset=0)."""
-    # Extracción incremental: solo omite archivos ya extraídos con idéntico tamaño (salvo force_reextract=True)
-
+    """Extrae artefactos clave Windows/Linux/Unix/macOS desde .E01/.dd/.raw/.vmdk/.vhdx vía Dissect + TSK CLI."""
     extract_dir.mkdir(parents=True, exist_ok=True)
-    is_e01 = image_path.suffix.lower() in E01_EXTS
-    pytsk3, pyewf = _import_forensic_libs(require_pyewf=is_e01)
-
-    ewf_handle = None
-    img_info = None
     extracted = 0
+    _user_magic_dirs = ("/users/", "/home/", "/desktop", "/documents", "/downloads", "/temp")
 
-    try:
-        if is_e01:
-            img_info, ewf_handle = _open_ewf_img_info(pytsk3, pyewf, image_path)
-        else:
-            img_info = pytsk3.Img_Info(str(image_path))
-
-        fs_handles = _open_filesystems(pytsk3, img_info)
-        reg_type = getattr(pytsk3, "TSK_FS_META_TYPE_REG", 1)
-        dir_type = getattr(pytsk3, "TSK_FS_META_TYPE_DIR", 2)
-
-        candidate_roots = (
-            ["/etc", "/private/etc", "/var/log", "/private/var/log", "/home", "/root", "/Users"]
-            if target_os == "linux"
-            else [
-                "/Windows/System32/config",
-                "/Windows/System32/winevt/Logs",
-                "/Windows/Prefetch",
-                "/$Recycle.Bin",
-                "/Users",
-                "/etc",
-                "/private/etc",
-                "/var/log",
-                "/private/var/log",
-                "/home",
-                "/root",
-            ]
-        )
-
-        for _offset_bytes, fs_info in fs_handles:
-            seed_dirs: list[str] = []
-            for rpath in candidate_roots:
-                try:
-                    fs_info.open_dir(path=rpath)
-                    seed_dirs.append(rpath)
-                except Exception:
-                    continue
-            if not seed_dirs:
-                seed_dirs = ["/"]
-
-            stack = list(reversed(seed_dirs))
-            visited_dirs: set[str] = set()
-
-            while stack and extracted < max_files:
-                cur_dir = stack.pop()
-                if cur_dir in visited_dirs:
-                    continue
-                visited_dirs.add(cur_dir)
-
-                cur_low = cur_dir.lower()
-                if any(noise.rstrip("/") == cur_low.rstrip("/") or noise in f"{cur_low}/" for noise in EXCLUDED_OS_NOISE_DIRS):
-                    continue
-
-                try:
-                    directory = fs_info.open_dir(path=cur_dir)
-                except Exception:
-                    continue
-
-                for entry in directory:
-                    if extracted >= max_files:
-                        break
+    with ForensicImageSession(image_path) as session:
+        for full_path, name_str, size_b, _ts_iso, mtime_raw, _fs_label, _off, read_fn in session.iter_files_recursive(
+            max_files=max_files * 5,
+            excluded_dirs=EXCLUDED_OS_NOISE_DIRS,
+        ):
+            if extracted >= max_files:
+                break
+            try:
+                should_extract = _is_relevant_forensic_file(full_path, name_str, size_b) or (
+                    0 < size_b <= 250 * 1024 * 1024 and artifact_registry.match_path(full_path, target_os) is not None
+                )
+                if not should_extract and 0 < size_b <= 50 * 1024 * 1024 and any(d in full_path.lower() for d in _user_magic_dirs):
                     try:
-                        raw_name = getattr(getattr(entry, "info", None), "name", None)
-                        name_bytes = getattr(raw_name, "name", b"")
-                        name_str = (
-                            name_bytes.decode("utf-8", errors="replace")
-                            if isinstance(name_bytes, (bytes, bytearray))
-                            else str(name_bytes)
-                        )
-                        if not name_str or name_str in (".", "..", "$OrphanFiles"):
-                            continue
-
-                        meta = getattr(entry.info, "meta", None)
-                        if meta is None:
-                            continue
-
-                        full_path = f"{cur_dir.rstrip('/')}/{name_str}" if cur_dir != "/" else f"/{name_str}"
-                        m_type = getattr(meta, "type", None)
-
-                        if m_type == dir_type:
-                            stack.append(full_path)
-                        elif m_type == reg_type:
-                            size_b = int(getattr(meta, "size", 0) or 0)
-                            _user_magic_dirs = ("/users/", "/home/", "/desktop", "/documents", "/downloads", "/temp")
-                            should_extract = _is_relevant_forensic_file(full_path, name_str, size_b) or (
-                                0 < size_b <= 250 * 1024 * 1024 and artifact_registry.match_path(full_path, target_os) is not None
-                            )
-                            if not should_extract and 0 < size_b <= 50 * 1024 * 1024 and any(d in full_path.lower() for d in _user_magic_dirs):
-                                try:
-                                    hdr = entry.read_random(0, min(16, size_b))
-                                    if artifact_registry.match_magic_bytes(hdr, target_os) is not None:
-                                        should_extract = True
-                                except Exception:
-                                    pass
-                            if should_extract:
-                                rel = full_path.lstrip("/\\").replace(":", "")
-                                dest = extract_dir / rel
-                                if not force_reextract and dest.is_file() and dest.stat().st_size == size_b:
-                                    continue
-                                dest.parent.mkdir(parents=True, exist_ok=True)
-                                pos = 0
-                                chunk_size = 1024 * 1024
-                                with dest.open("wb") as out_f:
-                                    while pos < size_b:
-                                        data = entry.read_random(pos, min(chunk_size, size_b - pos))
-                                        if not data:
-                                            break
-                                        out_f.write(data)
-                                        pos += len(data)
-                                mtime_raw = getattr(meta, "mtime", None)
-                                if mtime_raw and float(mtime_raw) > 0:
-                                    mt = float(mtime_raw)
-                                    os.utime(dest, (mt, mt))
-                                extracted += 1
+                        hdr, _, _ = session.read_file_bytes(full_path, offset=0, length=min(16, size_b))
+                        if artifact_registry.match_magic_bytes(hdr, target_os) is not None:
+                            should_extract = True
                     except Exception:
-                        continue
-    finally:
-        try:
-            if img_info is not None and hasattr(img_info, "close"):
-                img_info.close()
-        except Exception:
-            pass
-        try:
-            if ewf_handle is not None and hasattr(ewf_handle, "close"):
-                ewf_handle.close()
-        except Exception:
-            pass
+                        pass
+                if not should_extract:
+                    continue
+
+                rel = full_path.lstrip("/\\").replace(":", "")
+                dest = extract_dir / rel
+                if not force_reextract and dest.is_file() and dest.stat().st_size == size_b:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(read_fn())
+                if mtime_raw and float(mtime_raw) > 0:
+                    mt = float(mtime_raw)
+                    os.utime(dest, (mt, mt))
+                extracted += 1
+            except Exception:
+                continue
 
     return extract_dir
 
